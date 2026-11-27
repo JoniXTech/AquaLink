@@ -1630,7 +1630,9 @@ class Player extends EventEmitter {
       this._endReplaced(payload?.track)
       return
     }
-    if (track && !oneShot) this.previousTracks.push(track)
+    // History lists what played: a failed track, even one that had started,
+    // is no entry.
+    if (track && !oneShot && !isFailure) this.previousTracks.push(track)
     if (this.shouldDeleteMessage && !this._reconnecting && !this._resuming)
       _functions.safeDel(this.nowPlayingMessage)
     this.current = null
@@ -1801,12 +1803,12 @@ class Player extends EventEmitter {
   // What follows a failed or cleaned-up track: the next one, or the end of
   // the queue. A paused player stays paused on the next track. At the end
   // it is not playing, as after a finished track: hosts start their next
-  // pick from QueueEnd only when it isn't.
+  // pick from QueueEnd only when it isn't. A failed end keeps the history
+  // and data like a finished one; only the node dropping the player clears.
   async _advanceAfterFailure(track, isCleanup = false) {
     if (!this.queue.size || isCleanup) {
       this.playing = false
-      // A failed one-shot must not wipe the history it stayed out of.
-      if (!track?.oneShot || isCleanup)
+      if (isCleanup)
         this.clearData({
           preserveTracks: this._reconnecting || this._resuming
         })
@@ -1896,10 +1898,8 @@ class Player extends EventEmitter {
         this._stopStuck()
       return
     }
-    // Only a claim given up with its end held is a play of its own. A retry
-    // that starts pushes the track at its own end, and a retry that fails
-    // either holds a new claim or ends normally.
-    if (!claim.track.oneShot) this.previousTracks.push(claim.track)
+    // A given-up failure is no history entry. A retry that starts adds the
+    // track once, at its own end.
     if (this.shouldDeleteMessage && !this._reconnecting && !this._resuming)
       _functions.safeDel(this.nowPlayingMessage)
     this.current = null
