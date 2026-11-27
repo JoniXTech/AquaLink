@@ -128,6 +128,11 @@ suppression flags that could get stuck and leave a player silent for good.
   claimed the same way from the `trackStuck` listener: claimed, it isn't
   stopped (the retry replaces it), and if the claim is released or times
   out before the track ends, it is stopped then.
+- A failed track is no longer added to `previousTracks` (a `loadFailed`
+  end, or a claimed failure released or timed out), and a failure that
+  ends the queue no longer calls `clearData()`: the history, the data
+  store and `previousIdentifiers` stay, as after a finished last track.
+  A `cleanup` end still clears them. See `docs/history.md`.
 - New `nodeLinkRestored(node, { downMs, players, missing })`: the link came
   back inside its grace and nothing was moved. `nodeDisconnect` is still
   emitted at the close, and `nodeReconnect` once, with `linkGrace: true`,
