@@ -867,7 +867,7 @@ declare module 'aqualink' {
     ): Promise<LyricsResponse>
     loadTracks(
       identifier: string,
-      options?: RestRequestOptions
+      options?: RestRequestOptions & { limit?: number }
     ): Promise<unknown>
     destroy(): void
   }
@@ -1288,6 +1288,8 @@ declare module 'aqualink' {
     timeout?: number
     /** Send `query` as it is: a complete identifier, not text to search */
     raw?: boolean
+    /** At most this many tracks (1-100, else ignored); NodeLink only */
+    limit?: number
   }
 
   // Response and Data Interfaces

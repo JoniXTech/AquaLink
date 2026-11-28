@@ -1350,7 +1350,16 @@ class Aqua extends EventEmitter {
     return `${source || this.defaultSearchPlatform}${SEARCH_PREFIX}${q}`
   }
 
-  async resolve({ query, source, requester, nodes, signal, timeout, raw }) {
+  async resolve({
+    query,
+    source,
+    requester,
+    nodes,
+    signal,
+    timeout,
+    raw,
+    limit
+  }) {
     if (!this.initiated) throw new Error('Aqua not initialized')
     const node = this._getRequestNode(nodes)
     if (!node) throw new Error('No nodes available')
@@ -1359,7 +1368,8 @@ class Aqua extends EventEmitter {
     try {
       const response = await node.rest.loadTracks(formatted, {
         signal,
-        timeout
+        timeout,
+        limit
       })
       if (
         !response ||
