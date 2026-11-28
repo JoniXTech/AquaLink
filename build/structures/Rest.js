@@ -487,6 +487,8 @@ class Rest {
     // Taken now as well: a request queued behind a held one gets its turn
     // after the hold is settled and cleared, and is subject to it all the same.
     const heldAtQueue = this.node?._linkGate?.promise
+    if (heldAtQueue && this._guildLocked(guildId))
+      return Promise.reject(linkDropped())
     const result = (queues.get(guildId) || Promise.resolve()).then(
       async () => {
         if (this._destroyed) throw new Error('Rest destroyed')
@@ -494,6 +496,7 @@ class Rest {
         // is back; dropped if the player moved off it meanwhile.
         const hold = this.node?._linkGate?.promise || heldAtQueue
         if (hold) {
+          if (this._guildLocked(guildId)) throw linkDropped()
           const send = await hold
           if (this._destroyed) throw new Error('Rest destroyed')
           if (!send(guildId)) throw linkDropped()
@@ -510,6 +513,13 @@ class Rest {
       if (queues.get(guildId) === tail) queues.delete(guildId)
     })
     return result
+  }
+
+  // A move, rebuild or restore of the guild is running. The gate may only
+  // open once the node's own failover has had that guild's lock, so waiting
+  // on it from inside the lock never ends.
+  _guildLocked(guildId) {
+    return !!this.aqua?._guildLifecycleLocks?.has(String(guildId))
   }
 
   async _sendPlayerRequest(lane, method, endpoint, payload, signal, timeout) {

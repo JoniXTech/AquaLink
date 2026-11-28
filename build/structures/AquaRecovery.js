@@ -24,6 +24,8 @@ const RESTORE_VOICE_CHECK_MS = 5000
 // A node that lost a player reports it twice (WorkerFailedEvent, then a
 // 5001 close); within this window the second report is the same loss.
 const LOST_PLAYER_DEDUPE_MS = 10000
+// migratePlayer's answer for a player no node can take yet.
+const DEFERRED = Symbol('deferred')
 
 class AquaRecovery {
   constructor(aqua, deps) {
@@ -43,7 +45,12 @@ class AquaRecovery {
     this._brokenSnapshotNodes = new Set()
     this._brokenSnapshotWrites = new Map()
     this._lostPlayers = new Map()
+    // failed node -> timer of the next try at moving its deferred players
+    this._deferredRetries = new Map()
   }
+
+  // How often a failed node's deferred players are tried again.
+  static DEFERRED_RETRY_MS = 5000
 
   // The node no longer has this guild's player (a NodeLink worker died) and
   // will not bring it back: nothing there reconnects, so waiting for the
@@ -273,38 +280,102 @@ class AquaRecovery {
     state.attempts++
 
     try {
-      const players = Array.from(failedNode.players || [])
-      if (!players.length) return
-      const available = []
-      for (const node of this.aqua.nodeMap.values()) {
-        if (node !== failedNode && node.isUsable) available.push(node)
-      }
-      if (!available.length) throw new Error('No failover nodes')
-      // Only when players are actually moving; a node that dropped with
-      // nothing on it, or nowhere to go, has nodeDisconnect for that.
-      this.aqua.emit(AqualinkEvents.NodeFailover, failedNode)
-      const results = await this.migratePlayersOptimized(players, available)
-      const failures = []
-      for (const r of results) {
-        if (r.success) continue
-        failures.push({
-          guildId: r.guildId,
-          reason: r.error?.message || String(r.error)
-        })
-      }
-      this.aqua.emit(
-        AqualinkEvents.NodeFailoverComplete,
-        failedNode,
-        results.length - failures.length,
-        failures.length,
-        failures
-      )
-      this.performCleanup()
+      await this._moveNodePlayers(failedNode)
     } catch (error) {
       emitOperationalError(this.aqua, null, error)
     } finally {
       state.failoverInProgress = false
     }
+  }
+
+  // One round of moving a failed node's players. Those no node can take
+  // stay on it, held, and are tried again until it is back or empty.
+  async _moveNodePlayers(failedNode) {
+    const players = Array.from(failedNode.players || [])
+    if (!players.length) return
+    const available = []
+    for (const node of this.aqua.nodeMap.values()) {
+      if (node !== failedNode && node.isUsable) available.push(node)
+    }
+    if (!available.length) throw new Error('No failover nodes')
+    // Only when players are actually moving; a node that dropped with
+    // nothing on it, or nowhere to go, has nodeDisconnect for that.
+    this.aqua.emit(AqualinkEvents.NodeFailover, failedNode)
+    const results = await this.migratePlayersOptimized(players, available)
+    const failures = []
+    const deferred = []
+    for (const r of results) {
+      if (r.deferred) deferred.push(r.guildId)
+      else if (!r.success) {
+        failures.push({
+          guildId: r.guildId,
+          reason: r.error?.message || String(r.error)
+        })
+      }
+    }
+    this.aqua.emit(
+      AqualinkEvents.NodeFailoverComplete,
+      failedNode,
+      results.length - failures.length - deferred.length,
+      failures.length,
+      failures,
+      deferred
+    )
+    if (deferred.length) this._deferRetry(failedNode)
+    this.performCleanup()
+  }
+
+  _deferRetry(failedNode) {
+    if (this._deferredRetries.has(failedNode)) return
+    const timer = setTimeout(() => {
+      this._deferredRetries.delete(failedNode)
+      this._retryDeferred(failedNode).catch((error) =>
+        emitOperationalError(this.aqua, null, error)
+      )
+    }, AquaRecovery.DEFERRED_RETRY_MS)
+    timer.unref?.()
+    this._deferredRetries.set(failedNode, timer)
+  }
+
+  async _retryDeferred(failedNode) {
+    const id = failedNode.name || failedNode.host
+    // Back, or removed: its ready or destroy handling owns the players now.
+    if (
+      failedNode.isDestroyed ||
+      failedNode.isUsable ||
+      this.aqua.nodeMap.get(id) !== failedNode
+    )
+      return
+    const state = this._stateFor(id)
+    if (
+      state.failoverInProgress ||
+      failedNode.inLinkGrace ||
+      !this._hasFailoverTarget(failedNode)
+    ) {
+      if (failedNode._hasLivePlayers()) this._deferRetry(failedNode)
+      return
+    }
+    state.failoverInProgress = true
+    try {
+      await this._moveNodePlayers(failedNode)
+    } finally {
+      state.failoverInProgress = false
+    }
+  }
+
+  // Asked at every pick: a node's link can break during a failover, and a
+  // node it fills reaches the host's limit.
+  _canTakePlayer(node) {
+    if (!node.isUsable || node.inLinkGrace) return false
+    const limit = this.aqua.failoverOptions.capacity?.(node)
+    return limit == null || this.aqua._placedPlayers(node) < limit
+  }
+
+  _hasFailoverTarget(failedNode) {
+    for (const node of this.aqua.nodeMap.values()) {
+      if (node !== failedNode && this._canTakePlayer(node)) return true
+    }
+    return false
   }
 
   async migratePlayersOptimized(players, nodes) {
@@ -313,15 +384,17 @@ class AquaRecovery {
     // players assigned so far are weighed on the balancer's own scale --
     // a flat +1 each was a different unit from everything else in the score.
     const pickNode = () => {
-      let bestIndex = 0
-      let bestScore = this.aqua.scoreNode(nodes[0], { extraPlayers: counts[0] })
-      for (let i = 1; i < nodes.length; i++) {
+      let bestIndex = -1
+      let bestScore = Number.POSITIVE_INFINITY
+      for (let i = 0; i < nodes.length; i++) {
+        if (!this._canTakePlayer(nodes[i])) continue
         const score = this.aqua.scoreNode(nodes[i], { extraPlayers: counts[i] })
-        if (score < bestScore) {
+        if (bestIndex < 0 || score < bestScore) {
           bestIndex = i
           bestScore = score
         }
       }
+      if (bestIndex < 0) return null
       counts[bestIndex]++
       return nodes[bestIndex]
     }
@@ -335,8 +408,13 @@ class AquaRecovery {
         const result = batchResults[j]
         // Ended by the host while it waited: nothing was there to move.
         if (result.status === 'fulfilled' && !result.value) continue
+        const guildId = String(batch[j].guildId)
+        if (result.value === DEFERRED) {
+          results.push({ guildId, deferred: true })
+          continue
+        }
         results.push({
-          guildId: String(batch[j].guildId),
+          guildId,
           success: result.status === 'fulfilled',
           error: result.reason
         })
@@ -358,6 +436,11 @@ class AquaRecovery {
         const player = this.aqua.players.get(guildId)
         if (!player || player.destroyed) return null
         if (player !== listed && player.nodes?.isUsable) return player
+        // Picked before the old player goes: with no node to take it, it
+        // stays on the failed node, held, until a later round.
+        let targetNode = pickNode()
+        if (!targetNode) return DEFERRED
+        const oldNode = player.nodes
         const state = this.capturePlayerState(player)
         if (!state) throw new Error('Failed to capture state')
         const oldMessage = player.nowPlayingMessage || null
@@ -377,14 +460,24 @@ class AquaRecovery {
           preserveTracks: true,
           preserveReconnecting: true
         })
+        oldNode?._leaveCopy?.(guildId)
         const { maxRetries, retryDelay } = this.aqua.failoverOptions
         for (let retry = 0; retry < maxRetries; retry++) {
           let newPlayer = null
           try {
-            const targetNode = pickNode()
+            if (retry) targetNode = pickNode()
+            if (!targetNode) throw new Error('No failover node can take it')
+            const drops = targetNode._linkDrops
             newPlayer = this.createPlayerOnNode(targetNode, state)
             this._applyVoiceBootstrap(newPlayer, oldVoice)
             await this.restorePlayerState(newPlayer, state)
+            // Its requests were dropped when the link broke (they may not
+            // wait inside this lock), so what the node holds is partial.
+            if (!targetNode.isUsable || targetNode._linkDrops !== drops) {
+              throw new Error(
+                `Link to ${targetNode.name} broke during the move`
+              )
+            }
             if (oldMessage) newPlayer.nowPlayingMessage = oldMessage
             this.aqua.emit(
               AqualinkEvents.PlayerMigrated,
@@ -395,13 +488,16 @@ class AquaRecovery {
             )
             return newPlayer
           } catch (error) {
-            newPlayer?.destroy?.({
-              preserveClient: true,
-              skipRemote: true,
-              preserveMessage: true,
-              preserveTracks: true,
-              preserveReconnecting: true
-            })
+            if (newPlayer) {
+              newPlayer.destroy?.({
+                preserveClient: true,
+                skipRemote: true,
+                preserveMessage: true,
+                preserveTracks: true,
+                preserveReconnecting: true
+              })
+              targetNode?._leaveCopy?.(guildId)
+            }
             if (retry === maxRetries - 1) {
               // The player is gone for good (its playerDestroy came as the
               // migration began); the bot must not stay in the channel.
@@ -505,6 +601,8 @@ class AquaRecovery {
             guildId: id
           })
         )
+      } else if (oldNode !== targetNode && !oldNode?.isUsable) {
+        oldNode?._leaveCopy?.(id)
       }
 
       oldPlayer.destroy({
