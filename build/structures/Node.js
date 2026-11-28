@@ -157,6 +157,9 @@ class Node {
   static LINK_RETRY_DELAYS = Object.freeze([0, 250, 500, 1000, 2000])
   static LINK_ATTEMPT_TIMEOUT = 2000
   static LINK_ANSWER_CONFIRM_MS = 1000
+  // How long after the grace a held request may still wait, at most: the
+  // node's failover may be stuck, and the node may never be ready again.
+  static LINK_GATE_MAX_MS = 30000
 
   constructor(aqua, connOptions, options = {}) {
     this.aqua = aqua
@@ -220,6 +223,12 @@ class Node {
     // players' REST requests wait at until it is settled (Rest#_inGuildOrder).
     this._linkGrace = null
     this._linkGate = null
+    // Graces started so far: a move onto this node checks it did not break
+    // while being written to.
+    this._linkDrops = 0
+    // Guilds whose player this process left here while it could not reach
+    // the node (see _leaveCopy).
+    this._leftCopies = new Set()
 
     this._wsIsBun = !!process.isBun
     this._bunCleanup = null
@@ -282,6 +291,12 @@ class Node {
   /** The socket broke and is being reconnected; its players stay meanwhile. */
   get inLinkGrace() {
     return !!this._linkGrace
+  }
+
+  // Whether a held request for this guild may still go out here.
+  _holdsGuild = (guildId) => {
+    const player = this._getPlayer(guildId)
+    return !!player && !player.destroyed && player.nodes === this
   }
 
   /** The balancer's current score for this node. Lower is better. */
@@ -504,8 +519,14 @@ class Node {
     if (!(ms > 0)) return false
     // Resolves to whether a guild's held requests may still be sent.
     const gate = { promise: null, open: null }
+    const bound = setTimeout(
+      () => gate.open(this._holdsGuild),
+      ms + Node.LINK_GATE_MAX_MS
+    )
+    unrefTimer(bound)
     gate.promise = new Promise((resolve) => {
       gate.open = (send) => {
+        clearTimeout(bound)
         if (this._linkGate === gate) this._linkGate = null
         resolve(send)
       }
@@ -529,6 +550,7 @@ class Node {
     unrefTimer(grace.timer)
     this._linkGrace = grace
     this._linkGate = gate
+    this._linkDrops++
     if (this.aqua?.debugTrace) {
       this.aqua._trace('node.link.grace', {
         node: this.name,
@@ -562,12 +584,17 @@ class Node {
     }
     const moving = Promise.resolve(this.aqua?.handleNodeFailover?.(this))
     if (!grace) return
-    moving.catch(_functions.noop).then(() =>
-      grace.gate.open((guildId) => {
-        const player = this._getPlayer(guildId)
-        return !!player && !player.destroyed && player.nodes === this
-      })
-    )
+    moving.catch(_functions.noop).then(() => {
+      // Players the failover could not place stay held here until the node
+      // is ready again or the gate's bound runs out.
+      if (!this.isUsable && this._hasLivePlayers()) return
+      grace.gate.open(this._holdsGuild)
+    })
+  }
+
+  _hasLivePlayers() {
+    for (const player of this.players || []) if (!player.destroyed) return true
+    return false
   }
 
   // A ready during the grace. Resumed: the players are still there and
@@ -1145,7 +1172,12 @@ class Node {
       this._restoreLink(grace, !!payload.resumed).catch((err) =>
         this._emitError(`Link restore failed: ${_functions.errMsg(err)}`)
       )
+    } else {
+      // The grace ended (its failover may still be running): held requests
+      // go out for players still here, or are dropped with the session.
+      this._linkGate?.open(payload.resumed ? this._holdsGuild : () => false)
     }
+    this._endLeftCopies(!!payload.resumed)
 
     if (sessionInvalidated && this.aqua?.players) {
       this._emitDebug(
@@ -1210,6 +1242,33 @@ class Node {
         })
       })
     }
+  }
+
+  // A guild's player was moved off this node without a DELETE. Ended now if
+  // the node can be reached, else when its session comes back resumed (a
+  // new session no longer has it).
+  _leaveCopy(guildId) {
+    const id = String(guildId)
+    if (this.isUsable && !this.inLinkGrace) this._endCopy(id)
+    else this._leftCopies.add(id)
+  }
+
+  _endLeftCopies(resumed) {
+    const copies = this._leftCopies
+    this._leftCopies = new Set()
+    if (!resumed) return
+    for (const guildId of copies) {
+      if (!this._holdsGuild(guildId)) this._endCopy(guildId)
+    }
+  }
+
+  _endCopy(guildId) {
+    this.rest.destroyPlayer(guildId).catch((err) =>
+      this._emitDebug(
+        () =>
+          `Could not end the copy of guild ${guildId} left on ${this.name}: ${_functions.errMsg(err)}`
+      )
+    )
   }
 
   async _resumePlayers() {

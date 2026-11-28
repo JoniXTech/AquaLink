@@ -1178,6 +1178,12 @@ declare module 'aqualink' {
      * another comes at least 1 s after the first.
      */
     linkGraceMs?: number
+    /**
+     * Players a node may hold after a failover's move, asked at each pick;
+     * null or undefined means no limit. A player no node has room for stays
+     * on the failed node (reported as `deferred`) and is tried again.
+     */
+    capacity?: (node: Node) => number | null | undefined
   }
 
   export interface NodeLinkRestoredData {
@@ -2240,7 +2246,9 @@ declare module 'aqualink' {
       node: Node,
       successful: number,
       failed: number,
-      failures: FailoverFailure[]
+      failures: FailoverFailure[],
+      /** Guild ids left on the node for a later round (no node had room). */
+      deferred: string[]
     ) => void
     nodeConnectionStatus: (
       node: Node,

@@ -969,11 +969,7 @@ class Aqua extends EventEmitter {
     }
 
     const stats = node.stats
-    // Players created since the last stats frame are invisible to the node's
-    // own counters, so every new player used to land on the same node.
-    const pending = this._pendingPlayers(node)
-    const players =
-      ((stats?.playingPlayers || 0) + pending + extraPlayers) * PLAYER_WEIGHT
+    const players = (this._placedPlayers(node) + extraPlayers) * PLAYER_WEIGHT
 
     let load
     if (!stats || !node.statsUpdatedAt) {
@@ -1028,6 +1024,13 @@ class Aqua extends EventEmitter {
       this._nodeLoadCache.set(id, { load, epoch: this._selectionEpoch })
     }
     return load
+  }
+
+  // Players the node plays as it last reported, plus those created since:
+  // they are invisible to its own counters, so every new player used to land
+  // on the same node.
+  _placedPlayers(node) {
+    return (node.stats?.playingPlayers || 0) + this._pendingPlayers(node)
   }
 
   /**

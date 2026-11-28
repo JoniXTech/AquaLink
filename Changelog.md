@@ -152,6 +152,30 @@ suppression flags that could get stuck and leave a player silent for good.
   `pluginInfo.totalTracks`. Without a limit, or with one outside 1-100,
   the load is as before. Lavalink ignores it. See `docs/resolve-limit.md`.
 
+## Failover while several nodes drop at once
+
+- A failover no longer hangs when the node it moves players onto loses its
+  link mid-move. A request made while a move, rebuild or restore of the
+  guild holds its lock is dropped, instead of waiting for a node whose
+  gate only opens after its own failover has had that same lock. Each pick
+  skips nodes that are down or in a link grace, and a move whose target
+  broke during the restore is retried on another node.
+- A node's held requests always settle: when it is ready again, even after
+  its grace ended, and at the latest 30 s after the grace
+  (`Node.LINK_GATE_MAX_MS`). A node used to keep every request for its
+  guilds waiting for good once a failover hung.
+- New `failoverOptions.capacity(node)`: how many players a node may hold
+  after a failover's move (null for no limit), asked at each pick and
+  compared with the players the node reports plus the ones placed since. A
+  player no node has room for stays on the failed node, its requests held,
+  and is tried again every 5 s until it moves or the node is back.
+  `nodeFailoverComplete` gets a fifth argument, `deferred` (guild ids);
+  each retry round emits `nodeFailover` and `nodeFailoverComplete` again.
+- A player moved off a node without a DELETE (the node was down) is
+  deleted there once the node can be reached: at once if it is back, or
+  when its session resumes. A guild that has moved back to that node is
+  left alone; a new session forgets the list.
+
 ## Removed
 
 `Player.reconnectionRetries`, `_voiceRecovering`, `_isActivelyReconnecting`,
