@@ -147,6 +147,10 @@ suppression flags that could get stuck and leave a player silent for good.
   `pause()` set the flag to what they send.
 - `playerReconnected` is no longer emitted. A failed voice rejoins the same
   player instead of building a new one.
+- `resolve({ limit })` asks NodeLink for a preview: it loads at most
+  `limit` tracks (1-100) and says how many there are in
+  `pluginInfo.totalTracks`. Without a limit, or with one outside 1-100,
+  the load is as before. Lavalink ignores it. See `docs/resolve-limit.md`.
 
 ## Removed
 

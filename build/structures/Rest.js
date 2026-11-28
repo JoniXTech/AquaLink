@@ -917,10 +917,18 @@ class Rest {
     )
   }
 
+  // A limit asks NodeLink for a preview: it stops paging early and answers
+  // pluginInfo.totalTracks. Lavalink ignores it; outside 1-100 it is not sent.
   async loadTracks(identifier, options) {
+    const limit = options?.limit
+    const limitParam =
+      Number.isInteger(limit) && limit >= 1 && limit <= 100
+        ? `&limit=${limit}`
+        : ''
+    const id = encodeURIComponent(identifier)
     return this.makeRequest(
       'GET',
-      `${this._endpoints.loadtracks}${encodeURIComponent(identifier)}`,
+      `${this._endpoints.loadtracks}${id}${limitParam}`,
       undefined,
       options
     )
