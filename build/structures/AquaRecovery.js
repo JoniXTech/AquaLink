@@ -696,6 +696,7 @@ class AquaRecovery {
       current: player.current || null,
       queue: player.queue?.toArray?.() || this.EMPTY_ARRAY,
       loop: player.loop,
+      loopCount: player.loopCount ? { ...player.loopCount } : null,
       shuffle: player.shuffle,
       deaf: player.deaf ?? false,
       mute: !!player.mute,
@@ -779,7 +780,7 @@ class AquaRecovery {
         newPlayer._quietly(() => newPlayer.queue.add(state.current))
       }
     }
-    newPlayer.loop = state.loop
+    newPlayer._restoreLoop(state.loop, state.loopCount)
     newPlayer.shuffle = state.shuffle
     for (const op of ops) {
       try {
@@ -1020,7 +1021,7 @@ class AquaRecovery {
   // what was saved. Pure: the caller applies it. `ended` is the saved track
   // when it finished during the gap; `displaced` is a track the node plays
   // that the snapshot knows nothing about, which has to be stopped.
-  _reconcileResumed(remote, current, queue, loop, savedPosition) {
+  _reconcileResumed(remote, current, queue, loop, savedPosition, count = null) {
     const nodeTrack = remote?.track || null
     const rest = queue.slice()
     if (nodeTrack) {
@@ -1052,7 +1053,8 @@ class AquaRecovery {
     const displaced = nodeTrack
     if (!current && !displaced)
       return { outcome: 'idle', current: null, queue: rest, ended: null }
-    if (current && loop === LOOP_MODES.TRACK) {
+    // A count's last play has ended: as Player#_takeLoopPlay, it goes on.
+    if (current && loop === LOOP_MODES.TRACK && count?.remaining !== 0) {
       return {
         outcome: 'replayed',
         current,
@@ -1075,8 +1077,6 @@ class AquaRecovery {
 
   async _adoptResumedPlayer(gId, p, { node, remote, asked }) {
     const { current, queue } = await this._restoreTracks(p, node)
-    const loop = typeof p.loop === 'number' ? p.loop : LOOP_MODES.NONE
-    const plan = this._reconcileResumed(remote, current, queue, loop, p.p)
 
     // No voice bootstrap from the snapshot: the node already has those
     // credentials, and the gateway session they belong to has gone. The op 4
@@ -1093,11 +1093,27 @@ class AquaRecovery {
     })
     const volume = remote ? remote.volume : p.vol
     if (Number.isFinite(volume)) player.volume = volume
+    this._applySavedModes(player, p)
+    const plan = this._reconcileResumed(
+      remote,
+      current,
+      queue,
+      player.loop,
+      p.p,
+      player.loopCount
+    )
     // The saved state is written quietly; see restorePlayerState.
     if (plan.queue.length)
       player._quietly(() => player.queue.add(...plan.queue))
-    this._applySavedModes(player, p)
     if (plan.ended) player.previousTracks.push(plan.ended)
+    // The saved track's natural end in the gap uses up a play of a count,
+    // as trackEnd would have.
+    if (
+      plan.ended &&
+      plan.outcome !== 'promoted' &&
+      player.loop === LOOP_MODES.TRACK
+    )
+      player._quietly(() => player._takeLoopPlay())
     if (plan.outcome === 'continued' || plan.outcome === 'promoted') {
       player.current = plan.current
       player.playing = true
@@ -1212,7 +1228,7 @@ class AquaRecovery {
   }
 
   _applySavedModes(player, p) {
-    if (typeof p.loop === 'number') player.loop = p.loop
+    if (typeof p.loop === 'number') player._restoreLoop(p.loop, p.lc)
     if (p.sh !== undefined) player.shuffle = p.sh
   }
 
@@ -1445,6 +1461,7 @@ class AquaRecovery {
       d: state.deaf,
       m: !!player.mute,
       loop: state.loop,
+      lc: state.loopCount,
       sh: state.shuffle,
       vs: connection
         ? {

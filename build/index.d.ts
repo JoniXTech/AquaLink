@@ -364,6 +364,7 @@ declare module 'aqualink' {
     txId: number
     volume: number
     loop: LoopModeName | LoopMode
+    loopCount: LoopCount | null
     queue: Queue
     shouldDeleteMessage: boolean
     leaveOnEnd: boolean
@@ -529,7 +530,7 @@ declare module 'aqualink' {
      * Sets the loop mode
      * @param mode Loop mode (off, track, queue)
      */
-    setLoop(mode: LoopMode | LoopModeName): Player
+    setLoop(mode: LoopMode | LoopModeName, options?: LoopOptions): Player
 
     /**
      * Sets the text channel for the player
@@ -1844,6 +1845,7 @@ declare module 'aqualink' {
     current: Track | null
     queue: Track[]
     loop: LoopMode
+    loopCount: LoopCount | null
     shuffle: boolean
     deaf: boolean
     mute: boolean
@@ -1917,7 +1919,7 @@ declare module 'aqualink' {
   export type PlayerChangeData =
     | { kind: 'pause'; value: boolean }
     | { kind: 'volume'; value: number }
-    | { kind: 'loop'; value: LoopModeName }
+    | { kind: 'loop'; value: LoopModeName; count: LoopCount | null }
     | { kind: 'seek'; value: number }
     | { kind: 'filters'; value?: undefined }
     | { kind: 'audioTrack'; value: string | null }
@@ -1988,6 +1990,7 @@ declare module 'aqualink' {
     nw: string | null // nowPlayingMessage id
     n?: string | null // node that held the player
     loop?: number // loop mode, as Player.LOOP_MODES
+    lc?: LoopCount | null // loop count
   }
 
   export interface TrackResolutionOptions {
@@ -2133,6 +2136,15 @@ declare module 'aqualink' {
 
   export type LoopMode = 0 | 1 | 2
   export type LoopModeName = 'none' | 'track' | 'queue'
+  /** Plays still to come after the current one, of `times` in all. */
+  export interface LoopCount {
+    times: number
+    remaining: number
+  }
+  export interface LoopOptions {
+    /** 2 to 100, track loop only: total plays, the current one included */
+    times?: number
+  }
 
   export type LoadType =
     | 'track'
