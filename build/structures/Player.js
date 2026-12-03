@@ -18,6 +18,7 @@ const PLAYER_STATE = Object.freeze({
 })
 const LOOP_MODES = Object.freeze({ NONE: 0, TRACK: 1, QUEUE: 2 })
 const LOOP_MODE_NAMES = Object.freeze(['none', 'track', 'queue'])
+const LOOP_TIMES_MAX = 100
 const EVENT_HANDLERS = Object.freeze({
   TrackStartEvent: 'trackStart',
   TrackEndEvent: 'trackEnd',
@@ -298,6 +299,9 @@ class Player extends EventEmitter {
     // A stuck track aqualink stopped: its 'stopped' end is a failure, not a
     // skip, so queue loop drops it.
     this._stuckStop = null
+    // The track stop() took off, until its end: that end is a skip even if
+    // the track finished on the node before the stop got there.
+    this._stopped = null
     this.state = PLAYER_STATE.IDLE
     this.txId = 0
     this.isAutoplayEnabled = this.isAutoplay = false
@@ -333,6 +337,9 @@ class Player extends EventEmitter {
 
     this.volume = _functions.clamp(options.defaultVolume || 100)
     this.loop = this._parseLoop(options.loop)
+    // A counted track loop: { times, remaining }, `remaining` being the plays
+    // still to come after the current one. Null for no count.
+    this.loopCount = null
 
     const aquaOpts = aqua.options || {}
     this.shouldDeleteMessage = !!aquaOpts.shouldDeleteMessage
@@ -689,7 +696,7 @@ class Player extends EventEmitter {
 
     const replaced = this.current
     const replays = !!replaced && replaced === this._replayed
-    this._replayed = null
+    this._replayed = this._stopped = null
 
     try {
       let resolvedItem = null
@@ -1184,6 +1191,8 @@ class Player extends EventEmitter {
 
   stop() {
     if (this.destroyed || !this.playing) return this
+    this._stopped = this.current
+    this._endLoopCount()
     this.playing = this.paused = false
     this.position = 0
     this.batchUpdatePlayer(
@@ -1222,17 +1231,86 @@ class Player extends EventEmitter {
     return this
   }
 
-  setLoop(mode) {
+  // `times` (2 to 100, track loop only) plays the track that many times in
+  // all, counting the current play, then turns the loop off. It starts
+  // over from the current play each time it is set.
+  setLoop(mode, options = {}) {
     if (this.destroyed) return this
     const idx = typeof mode === 'string' ? LOOP_MODE_NAMES.indexOf(mode) : mode
     if (idx < 0 || idx > 2) throw new Error('Invalid loop mode')
-    if (this.loop === idx) return this
+    const times = options?.times
+    let count = null
+    if (times != null) {
+      if (idx !== LOOP_MODES.TRACK)
+        throw new TypeError('Player.setLoop(): times needs track loop')
+      if (!Number.isInteger(times) || times < 2 || times > LOOP_TIMES_MAX) {
+        throw new RangeError(
+          'Player.setLoop(): times must be a whole number from 2 to ' +
+            `${LOOP_TIMES_MAX}, got ${times}`
+        )
+      }
+      count = { times, remaining: times - 1 }
+    }
+    const was = this.loopCount
+    if (
+      this.loop === idx &&
+      was?.times === count?.times &&
+      was?.remaining === count?.remaining
+    )
+      return this
     this.loop = idx
+    this.loopCount = count
+    this._emitLoopChange()
+    return this
+  }
+
+  _emitLoopChange() {
+    const count = this.loopCount
     this._emitStateChange(AqualinkEvents.PlayerChange, {
       kind: 'loop',
-      value: LOOP_MODE_NAMES[idx]
+      value: LOOP_MODE_NAMES[this.loop],
+      count: count && { ...count }
     })
-    return this
+  }
+
+  // A natural end in track loop: true if the track plays again. A play of
+  // the count is used up first, so the last one ends with the loop off.
+  _takeLoopPlay() {
+    const count = this.loopCount
+    if (!count) return true
+    if (count.remaining > 0) {
+      this.loopCount = { times: count.times, remaining: count.remaining - 1 }
+      this._emitLoopChange()
+      return true
+    }
+    this._endLoopCount()
+    return false
+  }
+
+  // A restore's write of the saved mode and count: no event, and a count
+  // that is not a valid one for track loop is dropped.
+  _restoreLoop(loop, count) {
+    this.loop = this._parseLoop(loop)
+    const { times, remaining } = count || {}
+    this.loopCount =
+      this.loop === LOOP_MODES.TRACK &&
+      Number.isInteger(times) &&
+      times >= 2 &&
+      times <= LOOP_TIMES_MAX &&
+      Number.isInteger(remaining) &&
+      remaining >= 0 &&
+      remaining < times
+        ? { times, remaining }
+        : null
+  }
+
+  // A count belongs to the track it was set on: once that play is cut
+  // short, the loop is off.
+  _endLoopCount() {
+    if (!this.loopCount) return
+    this.loopCount = null
+    this.loop = LOOP_MODES.NONE
+    this._emitLoopChange()
   }
 
   setTextChannel(channel) {
@@ -1630,6 +1708,8 @@ class Player extends EventEmitter {
       this._endReplaced(payload?.track)
       return
     }
+    const skipped = !!track && track === this._stopped
+    this._stopped = null
     // History lists what played: a failed track, even one that had started,
     // is no entry.
     if (track && !oneShot && !isFailure) this.previousTracks.push(track)
@@ -1648,19 +1728,26 @@ class Player extends EventEmitter {
     // A gapless or crossfade end is a finished track whose successor the node
     // has already started.
     const promoted = PROMOTION_REASONS.has(reason)
-    const finished = reason === 'finished' || promoted
+    const finished = !skipped && (reason === 'finished' || promoted)
     let requeue = false
+    let emitted = false
     if (track && !oneShot) {
-      if (finished && this.loop === LOOP_MODES.TRACK) {
+      if (finished && this.loop === LOOP_MODES.TRACK && this._takeLoopPlay()) {
         this.aqua.emit(AqualinkEvents.TrackEnd, this, track, reason)
-        if (promoted) this._adoptPromotion(track, reason)
-        else await this.play(track)
-        return
+        if (this.destroyed) return
+        // The replay is decided after the emit, so a host that turns the
+        // loop off from trackEnd gets the next track instead.
+        if (this.loop === LOOP_MODES.TRACK) {
+          if (promoted) this._adoptPromotion(track, reason)
+          else await this.play(track)
+          return
+        }
+        emitted = true
       }
       // A skipped track goes round again in queue loop like a finished one;
       // in track loop a skip still moves on.
       requeue =
-        (finished || (reason === 'stopped' && !stuck)) &&
+        (finished || ((skipped || reason === 'stopped') && !stuck)) &&
         this.loop === LOOP_MODES.QUEUE
     }
 
@@ -1671,7 +1758,7 @@ class Player extends EventEmitter {
     let adopted = false
     this.queue._batch(() => {
       if (requeue) this.queue.add(track)
-      this.aqua.emit(AqualinkEvents.TrackEnd, this, track, reason)
+      if (!emitted) this.aqua.emit(AqualinkEvents.TrackEnd, this, track, reason)
       if (promoted && !this.destroyed && this.queue.first?.track) {
         this._adoptPromotion(this.queue.dequeue(), reason)
         adopted = true
@@ -1806,6 +1893,7 @@ class Player extends EventEmitter {
   // pick from QueueEnd only when it isn't. A failed end keeps the history
   // and data like a finished one; only the node dropping the player clears.
   async _advanceAfterFailure(track, isCleanup = false) {
+    this._endLoopCount()
     if (!this.queue.size || isCleanup) {
       this.playing = false
       if (isCleanup)
@@ -2084,6 +2172,7 @@ class Player extends EventEmitter {
     if (this.current?.dispose && !preserveTracks) this.current.dispose()
     this.current = this._audioSwitch = this._replayed = this._promotion = null
     this._replacing.length = 0
+    this._endLoopCount()
     this.position = this.timestamp = 0
     this.queue?.clear({ dispose: !preserveTracks })
     return this

@@ -1505,6 +1505,7 @@ class Aqua extends EventEmitter {
       pl: player.playing,
       nw: player.nowPlayingMessage?.id || null,
       loop: player.loop,
+      lc: player.loopCount,
       resuming: true
     }
   }
