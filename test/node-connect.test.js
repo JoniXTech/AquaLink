@@ -57,6 +57,8 @@ async function fakeNode(mode = {}) {
     sessions: new Set(),
     sockets: new Set(),
     held: new Set(),
+    // When the client gave up on a request the node had not answered.
+    dropped: [],
     players: []
   }
   const answer = (res, how, body) => {
@@ -78,6 +80,9 @@ async function fakeNode(mode = {}) {
   }
   const server = http.createServer((req, res) => {
     node.held.add(res)
+    res.on('close', () => {
+      if (!res.writableFinished) node.dropped.push(Date.now())
+    })
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
@@ -438,13 +443,45 @@ describe('one controller per node', () => {
     assert.equal(events.connects, 1)
   })
 
-  it('destroy during the REST check: the attempt ends, nothing becomes ready', async () => {
+  it('a REST answer that ignores the abort still cannot ready an ended attempt', async () => {
+    Node.READY_REST_TIMEOUT = REST_MS
+    const fake = await fakeNode({ patch: { delay: REST_MS * 2 } })
+    const { node, events } = setup(fake.port, { reconnectTimeout: 1000 })
+    const real = node.rest.makeRequest.bind(node.rest)
+    node.rest.makeRequest = (method, endpoint, body, options) =>
+      real(method, endpoint, body, { ...options, signal: null, timeout: 1000 })
+    await assert.rejects(node.connect(), /REST check: timeout/)
+    await sleep(REST_MS * 2)
+    assert.equal(node.isUsable, false)
+    assert.equal(node.connected, false)
+    assert.equal(node.lastAttempt.ok, false)
+    assert.equal(events.readies.length, 0)
+  })
+
+  it('socket closed during the REST check: one closed failure, its request dropped with it', async () => {
+    const fake = await fakeNode({ patch: 'hang' })
+    const { node, events } = setup(fake.port, { reconnectTimeout: 1000 })
+    const p = node.connect()
+    assert.ok(await until(() => fake.patches() === 1))
+    const closedAt = Date.now()
+    fake.ws.terminate()
+    await assert.rejects(p, /REST check: closed \(code 1006/)
+    assert.ok(await until(() => fake.dropped.length >= 1, 1000))
+    assert.ok(fake.dropped[0] - closedAt < 100, 'request cancelled with the attempt')
+    assert.equal(events.attempts.length, 1)
+    assert.equal(events.errors.length, 1)
+  })
+
+  it('destroy during the REST check: the attempt ends, its request is dropped, nothing becomes ready', async () => {
     const fake = await fakeNode({ patch: 'hang' })
     const { node, events } = setup(fake.port)
     const p = node.connect()
     assert.ok(await until(() => fake.patches() === 1))
+    const destroyedAt = Date.now()
     node.destroy(true)
     await assert.rejects(p, /destroyed/)
+    assert.ok(await until(() => fake.dropped.length >= 1, 1000))
+    assert.ok(fake.dropped[0] - destroyedAt < 50, 'request cancelled with the attempt')
     await sleep(50)
     assert.equal(events.connects, 0)
     assert.equal(events.readies.length, 0)
