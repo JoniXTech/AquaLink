@@ -40,6 +40,7 @@ afterEach(async () => {
 // mode.upgrade: 'accept' | 'hang' | an HTTP status
 // mode.ready: 'send' | 'none'; mode.resume: resume a known Session-Id
 // mode.patch / mode.info: 'ok' | 'hang' | an HTTP status | { delay }
+//   | { status, bare: true } (no body)
 async function fakeNode(mode = {}) {
   const node = {
     mode: {
@@ -60,6 +61,10 @@ async function fakeNode(mode = {}) {
   }
   const answer = (res, how, body) => {
     if (how === 'hang') return
+    if (how?.bare) {
+      res.writeHead(how.status)
+      return res.end()
+    }
     if (typeof how === 'number') {
       res.writeHead(how, { 'content-type': 'application/json' })
       return res.end('{"error":"fake"}')
@@ -96,7 +101,9 @@ async function fakeNode(mode = {}) {
     node.upgrades++
     node.sockets.add(socket)
     const how =
-      req.headers.authorization === node.password ? node.mode.upgrade : 401
+      node.mode.upgrade === 'hang' || req.headers.authorization === node.password
+        ? node.mode.upgrade
+        : 401
     if (how === 'hang') return
     if (typeof how === 'number') {
       socket.end(`HTTP/1.1 ${how} Fake\r\nContent-Length: 0\r\n\r\n`)
@@ -309,6 +316,52 @@ describe('a connection attempt has one deadline and one cause', () => {
     fake.password = 'pw'
     await node.connect()
     assert.equal(node.isUsable, true)
+  })
+})
+
+describe('the cause of a bare answer', () => {
+  it('REST check answered 503 with no body: http 503, not ready', async () => {
+    const fake = await fakeNode({ info: { status: 503, bare: true } })
+    const { node, events } = setup(fake.port)
+    await assert.rejects(node.connect(), /REST check: http \(HTTP 503/)
+    assert.equal(events.attempts[0].status, 503)
+    assert.equal(node.isUsable, false)
+  })
+
+  // An older Bun names no status for a failed upgrade.
+  const bareNon101 = (node) =>
+    node.ws.emit(
+      'error',
+      new Error("WebSocket connection to 'x' failed: Expected 101 status code")
+    )
+
+  it('older Bun, wrong password: REST answers 401 with no body, so auth', async () => {
+    const fake = await fakeNode({ upgrade: 'hang' })
+    fake.password = 'other'
+    const { node, events } = setup(fake.port)
+    const p = node.connect()
+    assert.ok(await until(() => fake.upgrades === 1))
+    bareNon101(node)
+    await assert.rejects(p, /auth \(HTTP 401/)
+    assert.deepEqual(
+      [events.attempts[0].phase, events.attempts[0].cause],
+      ['dial', 'auth']
+    )
+    assert.equal(events.attempts.length, 1)
+  })
+
+  it('older Bun, node down behind its proxy: REST answers, so non101', async () => {
+    const fake = await fakeNode({ upgrade: 'hang' })
+    const { node, events } = setup(fake.port)
+    const p = node.connect()
+    assert.ok(await until(() => fake.upgrades === 1))
+    bareNon101(node)
+    await assert.rejects(p, /non101/)
+    assert.deepEqual(
+      [events.attempts[0].cause, events.attempts[0].status],
+      ['non101', null]
+    )
+    assert.ok(events.attempts[0].ms < ATTEMPT_MS)
   })
 })
 
