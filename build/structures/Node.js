@@ -29,6 +29,12 @@ const OPS_STATS = 'stats'
 const OPS_READY = 'ready'
 const OPS_PLAYER_UPDATE = 'playerUpdate'
 const OPS_EVENT = 'event'
+// What a connection attempt was waiting for when it failed.
+const PHASE_WAIT = Object.freeze({
+  dial: 'the WebSocket upgrade',
+  ready: 'the ready op',
+  rest: 'the REST check'
+})
 
 const unrefTimer = (t) => {
   try {
@@ -83,16 +89,41 @@ const _functions = {
 
   // The upgrade was answered with an HTTP status instead of a socket: the
   // proxy is up and the node's WebSocket is not behind it. ws names the
-  // status; Bun only says it was not 101 (0 here). null: nothing answered.
+  // status, Bun 1.4 appends it; an older Bun only says it was not 101 (0
+  // here). null: nothing answered.
   upgradeStatus(err) {
     const msg = err?.message || ''
     const ws = /Unexpected server response: (\d+)/.exec(msg)
     if (ws) return Number(ws[1])
-    return msg.includes('Expected 101 status code') ? 0 : null
+    const bun = /Expected 101 status code(?::\s*(\d+))?/.exec(msg)
+    return bun ? Number(bun[1] || 0) : null
   },
 
   errMsg(err) {
     return err?.message || String(err)
+  },
+
+  // Why the node could not be reached, from a socket or REST error. status
+  // is the upgrade's HTTP status (upgradeStatus), else the REST one.
+  failureCause(err, status = _functions.statusCode(err)) {
+    const error = _functions.errMsg(err)
+    if (status === 401 || status === 403) return { cause: 'auth', status, error }
+    if (status !== null && status !== undefined) {
+      const upgrade = _functions.upgradeStatus(err) !== null
+      return { cause: upgrade ? 'non101' : 'http', status: status || null, error }
+    }
+    const text = `${err?.code || ''} ${error}`
+    if (/ECONNREFUSED|refused/i.test(text)) return { cause: 'refused', error }
+    if (/timed? ?out|aborted/i.test(text)) return { cause: 'timeout', error }
+    return { cause: 'network', error }
+  },
+
+  // The REST check only needs an answer: a 404 (an endpoint the node does
+  // not have) is one. No answer, a 5xx or a refused password is not.
+  answered(err) {
+    const status = _functions.statusCode(err)
+    if (!status || status >= 500 || status === 401 || status === 403) throw err
+    return status
   },
 
   statusCode(err) {
@@ -107,12 +138,19 @@ const _functions = {
 }
 
 class Node {
-  static BACKOFF_MULTIPLIER = 1.5
+  // Outside a link grace, retries wait reconnectTimeout doubled per
+  // attempt (2, 4, 8, 16, 32, 60 s by default), each wait drawn from 75 to
+  // 100 % of that so a fleet of clients does not retry in step.
+  static BACKOFF_FACTOR = 2
+  static BACKOFF_JITTER = 0.25
   static MAX_BACKOFF = 60000
+  // The attempt count only starts over once a connection has held this
+  // long, so a node that opens and drops again keeps backing off.
+  static STABLE_RESET_MS = 60000
+  // Each REST request of an attempt's REST check, at most.
+  static READY_REST_TIMEOUT = 2000
   static DEFAULT_RECONNECT_TIMEOUT = 2000
   static DEFAULT_RESUME_TIMEOUT = 60
-  static JITTER_MAX = 2000
-  static JITTER_FACTOR = 0.2
   static WS_CLOSE_NORMAL = 1000
   static WS_CLOSE_ABNORMAL = 1006
   static DEFAULT_MAX_PAYLOAD = 1048576
@@ -131,8 +169,6 @@ class Node {
     'passphrase',
     'servername'
   ])
-  static INFO_FETCH_TIMEOUT = 10000
-  static INFINITE_BACKOFF = 10000
   // A node that vanished without closing the socket (host frozen, a proxy
   // holding the client side open) is only noticed on a write, and under Bun
   // nothing was ever written. Ping every interval; the socket is dead after
@@ -210,7 +246,18 @@ class Node {
     this.reconnectTimeoutId = null
     this.isDestroyed = false
     this._isConnecting = false
-    this._connectPromise = null
+    // The connection attempt in flight (see connect), and how many have
+    // been started on this node. A continuation of an attempt that is no
+    // longer this one is stale and does nothing.
+    this._attempt = null
+    this._generation = 0
+    this._attemptsSinceReady = 0
+    /** The last attempt's result, as nodeAttempt gave it. */
+    this.lastAttempt = null
+    this._stableTimer = null
+    // The session whose resume settings the node has accepted: a resumed
+    // ready of it needs no new PATCH.
+    this._resumeSession = null
     this.isNodelink = false
     // Whether the last ready resumed the session rather than opening a new
     // one. Only a resumed session can still hold the players of a previous
@@ -334,45 +381,16 @@ class Node {
     return guildId ? this.aqua?.players?.get?.(guildId) : null
   }
 
-  async _handleOpen() {
-    this.connected = true
-    this.state = NODE_STATE.READY
-    this._isConnecting = false
-    this.reconnectAttempted = 0
-    this._emitDebug('WebSocket connection established')
+  // The socket is open; the node is not usable until its ready and the
+  // REST check (see _attemptReady).
+  _handleOpen() {
+    this._emitDebug('WebSocket open, waiting for ready')
     if (this.aqua?.debugTrace) {
       this.aqua._trace('node.ws.open', {
         node: this.name,
         reconnectAttempted: this.reconnectAttempted
       })
     }
-
-    if (!this.aqua?.bypassChecks?.nodeFetchInfo && !this.info) {
-      const timeoutId = setTimeout(() => {
-        if (!this.isDestroyed) this._emitError('Node info fetch timeout')
-      }, Node.INFO_FETCH_TIMEOUT)
-      unrefTimer(timeoutId)
-
-      try {
-        this.info = await this.rest.makeRequest('GET', '/v4/info')
-        this.isNodelink = !!this.info?.isNodelink
-      } catch (err) {
-        this.info = null
-        if (_functions.statusCode(err) === 404) {
-          this._emitDebug(
-            'Node info endpoint unavailable (HTTP 404); continuing without remote info'
-          )
-        } else {
-          this._emitError(
-            `Failed to fetch node info: ${_functions.errMsg(err)}`
-          )
-        }
-      } finally {
-        clearTimeout(timeoutId)
-      }
-    }
-
-    this.aqua.emit(AqualinkEvents.NodeConnect, this)
   }
 
   _handleError(error) {
@@ -408,7 +426,10 @@ class Node {
     else if (op === OPS_STATS) {
       this._lastStatsAt = this._lastAliveAt
       this._updateStats(payload)
-    } else if (op === OPS_READY) this._handleReady(payload)
+    } else if (op === OPS_READY) {
+      if (this._attempt) this._attemptReady(this._attempt, payload)
+      else this._handleReady(payload)
+    }
     else this._handleCustomStringOp(op, payload)
   }
 
@@ -457,10 +478,13 @@ class Node {
     this._emitDebug(() => `Unknown op from Lavalink: ${op}`)
   }
 
+  // A connection that was ready closed. (An attempt's socket closing
+  // before that is the attempt failing, see _failAttempt.)
   _handleClose(code, reason) {
     this.connected = false
     this.state = this.isDestroyed ? NODE_STATE.IDLE : NODE_STATE.RECONNECTING
     this._isConnecting = false
+    this._clearStableReset()
 
     this.aqua.emit(AqualinkEvents.NodeDisconnect, this, {
       code,
@@ -545,7 +569,7 @@ class Node {
       if (this._linkGrace !== grace) return
       this._emitDebug(`Link to ${this.name} still down after ${ms} ms`)
       this._moveLinkPlayers('grace_expired')
-      if (!this._connectPromise) this._scheduleReconnect()
+      this._scheduleReconnect()
     }, ms)
     unrefTimer(grace.timer)
     this._linkGrace = grace
@@ -680,8 +704,12 @@ class Node {
     unrefTimer(this.reconnectTimeoutId)
   }
 
+  // The one place a next attempt is planned: a link retry inside a grace,
+  // else the backoff. Nothing is planned while an attempt is in flight; it
+  // plans its own successor when it fails.
   _scheduleReconnect() {
     this._clearReconnectTimeout()
+    if (this.isDestroyed || this._attempt) return
     if (this._linkGrace) return this._scheduleLinkRetry()
 
     const attempt = ++this.reconnectAttempted
@@ -693,21 +721,7 @@ class Node {
       })
     }
 
-    if (this.infiniteReconnects) {
-      this.aqua.emit(AqualinkEvents.NodeReconnect, this, {
-        infinite: true,
-        attempt,
-        backoffTime: Node.INFINITE_BACKOFF
-      })
-      this.reconnectTimeoutId = setTimeout(
-        this._boundHandlers.connect,
-        Node.INFINITE_BACKOFF
-      )
-      unrefTimer(this.reconnectTimeoutId)
-      return
-    }
-
-    if (this.reconnectAttempted > this.reconnectTries) {
+    if (!this.infiniteReconnects && attempt > this.reconnectTries) {
       this._emitError(
         new Error(`Max reconnection attempts reached (${this.reconnectTries})`)
       )
@@ -717,7 +731,7 @@ class Node {
 
     const backoffTime = this._calcBackoff(attempt)
     this.aqua.emit(AqualinkEvents.NodeReconnect, this, {
-      infinite: false,
+      infinite: !!this.infiniteReconnects,
       attempt,
       backoffTime
     })
@@ -729,13 +743,11 @@ class Node {
   }
 
   _calcBackoff(attempt) {
-    const baseBackoff =
-      this.reconnectTimeout * Node.BACKOFF_MULTIPLIER ** Math.min(attempt, 10)
-    const maxJitter = Math.min(
-      Node.JITTER_MAX,
-      baseBackoff * Node.JITTER_FACTOR
+    const delay = Math.min(
+      this.reconnectTimeout * Node.BACKOFF_FACTOR ** (attempt - 1),
+      Node.MAX_BACKOFF
     )
-    return Math.min(baseBackoff + Math.random() * maxJitter, Node.MAX_BACKOFF)
+    return Math.round(delay * (1 - Node.BACKOFF_JITTER * Math.random()))
   }
 
   _clearReconnectTimeout() {
@@ -744,213 +756,405 @@ class Node {
     this.reconnectTimeoutId = null
   }
 
+  _armStableReset() {
+    this._clearStableReset()
+    this._stableTimer = setTimeout(() => {
+      this._stableTimer = null
+      this.reconnectAttempted = 0
+    }, Node.STABLE_RESET_MS)
+    unrefTimer(this._stableTimer)
+  }
+
+  _clearStableReset() {
+    if (!this._stableTimer) return
+    clearTimeout(this._stableTimer)
+    this._stableTimer = null
+  }
+
+  // One attempt: dial, the ready op, then a REST check, all inside one
+  // deadline. A node is usable only once all three are done; any of them
+  // failing is one failure with one cause (nodeAttempt, nodeError). Calls
+  // while an attempt is in flight get that attempt.
   connect() {
     if (this.isDestroyed) return Promise.reject(new Error('Node is destroyed'))
-    if (this._connectPromise) return this._connectPromise
+    if (this._attempt) return this._attempt.promise
 
     const state = this.ws?.readyState
     if (state === WS_STATES.OPEN) {
       this._emitDebug('WebSocket already connected')
       return Promise.resolve()
     }
+    // A ready socket that is closing: its close still has to run.
     if (state === WS_STATES.CONNECTING || state === WS_STATES.CLOSING) {
       this._emitDebug('WebSocket is connecting/closing; skipping new connect')
       return Promise.reject(new Error('WebSocket is closing'))
     }
 
+    this._clearReconnectTimeout()
     this._isConnecting = true
     this.state = NODE_STATE.CONNECTING
     this._cleanup()
+
+    // Inside a link grace an attempt gets only what is left of it.
+    const now = Date.now()
+    const grace = this._linkGrace
+    const budget = grace
+      ? Math.max(
+          1,
+          Math.min(this.timeout, Node.LINK_ATTEMPT_TIMEOUT, grace.until - now)
+        )
+      : this.timeout
+    const attempt = {
+      generation: ++this._generation,
+      number: this._attemptsSinceReady + 1,
+      startedAt: now,
+      deadlineAt: now + budget,
+      linkGrace: !!grace,
+      phase: 'dial',
+      abort: new AbortController(),
+      timer: null,
+      settle: null,
+      promise: null,
+      // A non-101 whose status is being asked of REST (see _probeUpgrade).
+      probing: null,
+      info: undefined,
+      resumeSet: false
+    }
+    attempt.promise = new Promise((resolve, reject) => {
+      attempt.settle = (error) => (error ? reject(error) : resolve())
+    })
+    attempt.timer = setTimeout(() => {
+      this._failAttempt(
+        attempt,
+        attempt.probing
+          ? { cause: 'non101', error: attempt.probing }
+          : {
+              cause: 'timeout',
+              error: `no answer to ${PHASE_WAIT[attempt.phase]} within ${budget} ms`
+            }
+      )
+    }, budget)
+    unrefTimer(attempt.timer)
+    this._attempt = attempt
     if (this.aqua?.debugTrace) {
       this.aqua._trace('node.ws.connect', {
         node: this.name,
-        url: this.wsUrl
+        url: this.wsUrl,
+        generation: attempt.generation,
+        budget
       })
     }
 
-    // Inside a link grace an attempt gets only what is left of it.
-    const grace = this._linkGrace
-    const timeout = grace
-      ? Math.max(
-          1,
-          Math.min(
-            this.timeout,
-            Node.LINK_ATTEMPT_TIMEOUT,
-            grace.until - Date.now()
-          )
-        )
-      : this.timeout
+    try {
+      this._openSocket(attempt, budget)
+    } catch (err) {
+      this._failAttempt(attempt, _functions.failureCause(err, null))
+    }
+    return attempt.promise
+  }
 
-    let connectPromise
-    connectPromise = new Promise((resolve, reject) => {
-      let settled = false
-      let opened = false
-      let timer = null
-      const settle = (ok, error) => {
-        if (settled) return
-        settled = true
-        if (timer) clearTimeout(timer)
-        queueMicrotask(() => {
-          if (this._connectPromise === connectPromise)
-            this._connectPromise = null
-        })
-        this._rejectConnect = null
-        ok ? resolve() : reject(error)
-      }
-      timer = setTimeout(() => {
-        const error = new Error(`WebSocket open timeout: ${timeout}ms`)
-        this._isConnecting = false
-        this._cleanup()
-        settle(false, error)
-        this._scheduleReconnect()
-      }, timeout)
-      unrefTimer(timer)
-      this._rejectConnect = (error) => settle(false, error)
+  _openSocket(attempt, budget) {
+    const h = this._boundHandlers
+    const current = () => this._attempt === attempt
+    let closed = false
+    const onClose = (code, reason) => {
+      // Once per socket: a dead socket's close can arrive after it was
+      // already run by hand (see _closeDeadSocket).
+      if (closed) return
+      closed = true
+      this._clearHeartbeat()
+      if (!current()) return h.close(code, reason)
+      if (attempt.probing) return
+      this._failAttempt(attempt, {
+        cause: 'closed',
+        code,
+        error: _functions.reasonToString(reason)
+      })
+    }
+    const onOpen = (ws) => {
+      if (!current()) return
+      attempt.phase = 'ready'
+      this._startHeartbeat(ws, onClose)
+      h.open()
+    }
+    const onError = (error) => {
+      // A ready socket's error is reported; its close follows.
+      if (!current()) return h.error(error)
+      const status = _functions.upgradeStatus(error)
+      if (status === 0) return this._probeUpgrade(attempt, error)
+      this._failAttempt(attempt, _functions.failureCause(error, status))
+    }
 
-      try {
-        const h = this._boundHandlers
-        const onOpen = () => {
-          opened = true
-          h.open()
-          settle(true)
-        }
-        const onError = (error) => {
-          h.error(error)
-          if (!opened) {
-            this._isConnecting = false
-            this._cleanup()
-            settle(false, error)
-            const status = _functions.upgradeStatus(error)
-            const grace = this._linkGrace
-            if (grace && status !== null) {
-              const now = Date.now()
-              if (!grace.answeredAt) grace.answeredAt = now
-              const confirmed =
-                now - grace.answeredAt >= Node.LINK_ANSWER_CONFIRM_MS
-              this._emitDebug(
-                `Link to ${this.name} answered ${status || 'non-101'}${confirmed ? ': the node is down' : ', moving if it repeats'}`
-              )
-              if (confirmed) this._moveLinkPlayers('node_down')
-            }
-            this._scheduleReconnect()
-          }
-        }
-        // Once per socket: a dead socket's close can arrive after it was
-        // already run by hand (see _closeDeadSocket).
-        let closed = false
-        const onClose = (code, reason) => {
-          if (closed) return
-          closed = true
-          this._clearHeartbeat()
-          if (!opened) {
-            settle(
-              false,
-              new Error(
-                `WebSocket closed before open (code ${code}): ${_functions.reasonToString(reason)}`
-              )
-            )
-          }
-          h.close(code, reason)
-        }
+    if (this._wsIsBun) {
+      const ws = new WebSocketImpl(this.wsUrl, { headers: this._headers })
+      ws.binaryType = 'arraybuffer'
 
-        if (this._wsIsBun) {
-          const ws = new WebSocketImpl(this.wsUrl, { headers: this._headers })
-          ws.binaryType = 'arraybuffer'
-
-          const offs = []
-          const add = (type, fn, once = false) => {
-            const wrapped = once
-              ? (ev) => {
-                  try {
-                    ws.removeEventListener(type, wrapped)
-                  } catch {}
-                  fn(ev)
-                }
-              : fn
-            ws.addEventListener(type, wrapped)
-            offs.push(() => {
+      const offs = []
+      const add = (type, fn, once = false) => {
+        const wrapped = once
+          ? (ev) => {
               try {
                 ws.removeEventListener(type, wrapped)
               } catch {}
-            })
-          }
-
-          add(
-            'open',
-            () => {
-              this._startHeartbeat(ws, onClose)
-              onOpen()
-            },
-            true
-          )
-          add('pong', h.pong)
-
-          add(
-            'error',
-            (event) => {
-              const err = event?.error
-              onError(
-                err instanceof Error
-                  ? err
-                  : new Error(event?.message || 'WebSocket error')
-              )
-            },
-            false
-          )
-
-          add('message', (event) => {
-            const data = event?.data
-            if (typeof data === 'string') h.message(data, false)
-            else h.message(data, true)
-          })
-
-          add(
-            'close',
-            (event) => {
-              onClose(
-                typeof event?.code === 'number'
-                  ? event.code
-                  : Node.WS_CLOSE_NORMAL,
-                typeof event?.reason === 'string' ? event.reason : ''
-              )
-            },
-            true
-          )
-
-          this._bunCleanup = () => {
-            for (let i = 0; i < offs.length; i++) offs[i]()
-          }
-          this.ws = ws
-          return
-        }
-
-        const ws = new WebSocketImpl(this.wsUrl, {
-          headers: this._headers,
-          perMessageDeflate: false,
-          handshakeTimeout: timeout,
-          maxPayload: this.maxPayload,
-          skipUTF8Validation: this.skipUTF8Validation
+              fn(ev)
+            }
+          : fn
+        ws.addEventListener(type, wrapped)
+        offs.push(() => {
+          try {
+            ws.removeEventListener(type, wrapped)
+          } catch {}
         })
-
-        ws.once('open', () => {
-          this._startHeartbeat(ws, onClose)
-          onOpen()
-        })
-        ws.on('error', onError)
-        ws.on('message', h.message)
-        ws.on('pong', h.pong)
-        ws.once('close', onClose)
-
-        this.ws = ws
-      } catch (err) {
-        this._isConnecting = false
-        this._emitError(`Failed to create WebSocket: ${_functions.errMsg(err)}`)
-        settle(false, err)
-        this._scheduleReconnect()
       }
+
+      add('open', () => onOpen(ws), true)
+      add('pong', h.pong)
+      add('error', (event) => {
+        const err = event?.error
+        onError(
+          err instanceof Error
+            ? err
+            : new Error(event?.message || 'WebSocket error')
+        )
+      })
+      add('message', (event) => {
+        const data = event?.data
+        if (typeof data === 'string') h.message(data, false)
+        else h.message(data, true)
+      })
+      add(
+        'close',
+        (event) => {
+          onClose(
+            typeof event?.code === 'number' ? event.code : Node.WS_CLOSE_NORMAL,
+            typeof event?.reason === 'string' ? event.reason : ''
+          )
+        },
+        true
+      )
+
+      this._bunCleanup = () => {
+        for (let i = 0; i < offs.length; i++) offs[i]()
+      }
+      this.ws = ws
+      return
+    }
+
+    const ws = new WebSocketImpl(this.wsUrl, {
+      headers: this._headers,
+      perMessageDeflate: false,
+      handshakeTimeout: budget,
+      maxPayload: this.maxPayload,
+      skipUTF8Validation: this.skipUTF8Validation
     })
-    this._connectPromise = connectPromise
-    return connectPromise
+    ws.once('open', () => onOpen(ws))
+    ws.on('error', onError)
+    ws.on('message', h.message)
+    ws.on('pong', h.pong)
+    ws.once('close', onClose)
+    this.ws = ws
+  }
+
+  // An older Bun says only that the upgrade was not answered with 101. The
+  // node's REST, asked with the same password, tells a refused password
+  // from a node that is down behind its proxy.
+  _probeUpgrade(attempt, error) {
+    if (attempt.probing) return
+    attempt.probing = _functions.errMsg(error)
+    const timeout = Math.max(
+      1,
+      Math.min(Node.READY_REST_TIMEOUT, attempt.deadlineAt - Date.now())
+    )
+    this.rest
+      .makeRequest('GET', '/v4/info', undefined, {
+        signal: attempt.abort.signal,
+        timeout
+      })
+      .then(
+        () => null,
+        (err) => _functions.statusCode(err)
+      )
+      .then((status) => {
+        const auth = status === 401 || status === 403
+        this._failAttempt(attempt, {
+          cause: auth ? 'auth' : 'non101',
+          status: status || null,
+          error: attempt.probing
+        })
+      })
+  }
+
+  // The ready op on the attempt's socket: the session exists. The attempt
+  // ends once the node's REST has answered for it too.
+  _attemptReady(attempt, payload) {
+    if (attempt.phase !== 'ready') {
+      this._emitDebug(`Extra ready from ${this.name} during its REST check`)
+      return
+    }
+    if (!payload?.sessionId) {
+      this._failAttempt(attempt, {
+        cause: 'invalid',
+        error: 'ready payload without a sessionId'
+      })
+      return
+    }
+    attempt.phase = 'rest'
+    this._checkRest(attempt, payload.sessionId).then(
+      () => this._completeAttempt(attempt, payload),
+      (err) => this._failAttempt(attempt, _functions.failureCause(err))
+    )
+  }
+
+  // The node info (isNodelink is read off it before nodeConnect), and the
+  // session's resume settings once per session: a resumed session keeps
+  // the ones the node accepted. Both are bounded by the attempt.
+  async _checkRest(attempt, sessionId) {
+    const options = () => ({
+      signal: attempt.abort.signal,
+      timeout: Math.max(
+        1,
+        Math.min(Node.READY_REST_TIMEOUT, attempt.deadlineAt - Date.now())
+      )
+    })
+    const checks = []
+    const patch = this.autoResume && this._resumeSession !== sessionId
+    if (patch) {
+      const body = { resuming: true, timeout: this.resumeTimeout }
+      checks.push(
+        this.rest
+          .makeRequest('PATCH', `/v4/sessions/${sessionId}`, body, options())
+          .catch((err) => {
+            const status = _functions.answered(err)
+            this._emitDebug(
+              `Session resume settings refused (HTTP ${status}); not asked again for this session`
+            )
+          })
+          .then(() => {
+            attempt.resumeSet = true
+          })
+      )
+    }
+    const keepInfo = !this.aqua?.bypassChecks?.nodeFetchInfo
+    if (keepInfo || !patch) {
+      checks.push(
+        this.rest.makeRequest('GET', '/v4/info', undefined, options()).then(
+          (info) => {
+            if (keepInfo) attempt.info = info || null
+          },
+          (err) => {
+            const status = _functions.answered(err)
+            if (keepInfo) attempt.info = null
+            this._emitDebug(
+              `Node info unavailable (HTTP ${status}); continuing without remote info`
+            )
+          }
+        )
+      )
+    }
+    await Promise.all(checks)
+  }
+
+  _completeAttempt(attempt, payload) {
+    if (this._attempt !== attempt) return
+    this._attempt = null
+    clearTimeout(attempt.timer)
+    this._isConnecting = false
+    this._attemptsSinceReady = 0
+    this.connected = true
+    this.state = NODE_STATE.READY
+    if (attempt.info !== undefined) {
+      this.info = attempt.info
+      this.isNodelink = !!attempt.info?.isNodelink
+    }
+    if (attempt.resumeSet) this._resumeSession = payload.sessionId
+    this._armStableReset()
+    const result = this._attemptResult(attempt, {
+      ok: true,
+      resumed: !!payload.resumed
+    })
+    attempt.settle()
+    this.aqua.emit(AqualinkEvents.NodeAttempt, this, result)
+    if (this.isDestroyed) return
+    this._handleReady(payload, true).catch((err) =>
+      this._emitError(`Ready handling failed: ${_functions.errMsg(err)}`)
+    )
+  }
+
+  // Ends the attempt with its one cause, then plans the next one. Stale
+  // calls (the attempt already ended, or the node was destroyed) do nothing.
+  _failAttempt(attempt, { cause, status = null, code = null, error = null }) {
+    if (this._attempt !== attempt) return
+    this._attempt = null
+    clearTimeout(attempt.timer)
+    attempt.abort.abort()
+    this._isConnecting = false
+    this._cleanup()
+    this._attemptsSinceReady++
+    const fatal = cause === 'closed' && FATAL_CLOSE_CODES.includes(code)
+    const stop = cause === 'auth' || fatal
+    this.state = stop ? NODE_STATE.IDLE : NODE_STATE.RECONNECTING
+    const result = this._attemptResult(attempt, {
+      cause,
+      status,
+      code,
+      error
+    })
+    const detail = [
+      status ? `HTTP ${status}` : null,
+      code ? `code ${code}` : null,
+      error
+    ].filter(Boolean)
+    const err = new Error(
+      `Attempt ${result.attempt} to ${this.name} failed waiting for ${PHASE_WAIT[result.phase]}: ${cause}${detail.length ? ` (${detail.join(', ')})` : ''}${stop ? '; not retrying' : ''}`
+    )
+    err.attempt = result
+    attempt.settle(err)
+    this.aqua.emit(AqualinkEvents.NodeAttempt, this, result)
+    this.aqua.emit(AqualinkEvents.NodeError, this, err)
+    if (this.isDestroyed) return
+
+    if (fatal) {
+      this._clearSession()
+      this.destroy(true)
+      return
+    }
+    // A refused password is not retried until connect() is called again.
+    if (stop) {
+      if (this._linkGrace) this._moveLinkPlayers('node_auth')
+      return
+    }
+    const grace = this._linkGrace
+    if (grace && cause === 'non101') {
+      const now = Date.now()
+      if (!grace.answeredAt) grace.answeredAt = now
+      const confirmed = now - grace.answeredAt >= Node.LINK_ANSWER_CONFIRM_MS
+      this._emitDebug(
+        `Link to ${this.name} answered ${status || 'non-101'}${confirmed ? ': the node is down' : ', moving if it repeats'}`
+      )
+      if (confirmed) this._moveLinkPlayers('node_down')
+    }
+    this._scheduleReconnect()
+  }
+
+  _attemptResult(attempt, fields) {
+    const result = {
+      ok: false,
+      generation: attempt.generation,
+      attempt: attempt.number,
+      phase: fields.ok ? null : attempt.phase,
+      cause: null,
+      status: null,
+      code: null,
+      error: null,
+      resumed: null,
+      linkGrace: attempt.linkGrace,
+      ms: Date.now() - attempt.startedAt,
+      ...fields
+    }
+    this.lastAttempt = result
+    if (this.aqua?.debugTrace)
+      this.aqua._trace('node.attempt', { node: this.name, ...result })
+    return result
   }
 
   _startHeartbeat(ws, onClose) {
@@ -1050,11 +1254,17 @@ class Node {
     if (this.isDestroyed) return
 
     this.isDestroyed = true
-    this._rejectConnect?.(new Error('Node destroyed while connecting'))
+    const attempt = this._attempt
+    this._attempt = null
+    if (attempt) {
+      clearTimeout(attempt.timer)
+      attempt.abort.abort()
+      attempt.settle(new Error('Node destroyed while connecting'))
+    }
     this.state = NODE_STATE.IDLE
     this._isConnecting = false
-    this._connectPromise = null
     this._clearReconnectTimeout()
+    this._clearStableReset()
     this._cleanup()
     if (this._linkGrace) clearTimeout(this._linkGrace.timer)
     this._linkGrace = null
@@ -1141,7 +1351,9 @@ class Node {
     }
   }
 
-  async _handleReady(payload) {
+  // connecting: the ready ended a connection attempt, which nodeConnect
+  // announces once stale players are dealt with.
+  async _handleReady(payload, connecting = false) {
     const sessionId = payload?.sessionId
     if (!sessionId) {
       this._emitError('Ready payload missing sessionId')
@@ -1229,6 +1441,8 @@ class Node {
       }
     }
 
+    if (this.isDestroyed || this.sessionId !== sessionId) return
+    if (connecting) this.aqua.emit(AqualinkEvents.NodeConnect, this)
     this.aqua.emit(AqualinkEvents.NodeReady, this, {
       resumed: !!payload.resumed,
       sessionChanged,
@@ -1237,6 +1451,7 @@ class Node {
 
     if (this.autoResume) {
       setImmediate(() => {
+        if (this.isDestroyed || this.sessionId !== sessionId) return
         this._resumePlayers().catch((err) => {
           this._emitError(`_resumePlayers failed: ${_functions.errMsg(err)}`)
         })
@@ -1271,56 +1486,20 @@ class Node {
     )
   }
 
+  // The session's resume settings were sent by the attempt's REST check.
+  // A new session's players rejoin voice here; a resumed one still has its
+  // players, voice included, so nothing is sent to Discord for it.
   async _resumePlayers() {
     if (!this.sessionId) return
     if (this.aqua?.debugTrace) {
       this.aqua._trace('node.resume.begin', {
         node: this.name,
         sessionId: this.sessionId,
+        resumed: this.resumed,
         players: this.aqua?.players?.size || 0
       })
     }
 
-    let resumeSupported = true
-    try {
-      await this.rest.makeRequest('PATCH', `/v4/sessions/${this.sessionId}`, {
-        resuming: true,
-        timeout: this.resumeTimeout
-      })
-    } catch (err) {
-      if (_functions.statusCode(err) === 404) {
-        resumeSupported = false
-        this._emitDebug(
-          'Session resume endpoint unavailable (HTTP 404); falling back without server-side session resume'
-        )
-      } else {
-        if (this.aqua?.debugTrace) {
-          this.aqua._trace('node.resume.error', {
-            node: this.name,
-            error: _functions.errMsg(err)
-          })
-        }
-        this._emitError(`Failed to resume session: ${_functions.errMsg(err)}`)
-        throw err
-      }
-    }
-
-    if (!resumeSupported) {
-      try {
-        const existingPlayers = await this.rest.getPlayers()
-        if (Array.isArray(existingPlayers) && existingPlayers.length === 0) {
-          this._emitDebug(
-            'No players found on Lavalink for this session; will rejoin voice only'
-          )
-        }
-      } catch (_) {
-        // getPlayers may also 404 — that's fine, we already know session is invalid
-      }
-    }
-
-    // A resumed session still has its players, voice included (a link that
-    // came back inside its grace, see _restoreLink). A same-channel join for
-    // each would only risk new credentials and a voice handover mid-song.
     if (this.aqua?.players && !this.resumed) {
       const PLAYER_BATCH_SIZE = 20
       const playersToResume = []
@@ -1344,8 +1523,7 @@ class Node {
                 this.aqua._trace('node.resume.rejoin', {
                   node: this.name,
                   guildId,
-                  voiceChannel: player.voiceChannel,
-                  resumeSupported
+                  voiceChannel: player.voiceChannel
                 })
               }
               player.connect({

@@ -21,6 +21,7 @@ const AqualinkEvents = {
   NodeError: 'nodeError',
   NodeDisconnect: 'nodeDisconnect',
   NodeReconnect: 'nodeReconnect',
+  NodeAttempt: 'nodeAttempt',
   NodeDestroy: 'nodeDestroy',
   NodeReady: 'nodeReady',
   NodeCustomOp: 'nodeCustomOp',

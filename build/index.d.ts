@@ -293,6 +293,8 @@ declare module 'aqualink' {
     ws: unknown | null // WebSocket
     reconnectAttempted: number
     reconnectTimeoutId: NodeJS.Timeout | null
+    /** The last connection attempt's result, null before the first ends. */
+    lastAttempt: NodeAttemptResult | null
     isDestroyed: boolean
     stats: NodeStats
     /** `Date.now()` of the last stats frame, 0 if none has arrived. */
@@ -326,11 +328,14 @@ declare module 'aqualink' {
     getStats(): Promise<NodeStats>
 
     // Internal Methods
-    _handleOpen(): Promise<void>
+    _handleOpen(): void
     _handleError(error: Error | unknown): void
     _handleMessage(data: Buffer | string | unknown, isBinary: boolean): void
     _handleClose(code: number, reason: string | unknown): void
-    _handleReady(payload: Record<string, unknown>): Promise<void>
+    _handleReady(
+      payload: Record<string, unknown>,
+      connecting?: boolean
+    ): Promise<void>
     _resumePlayers(): Promise<void>
     _holdLink(): boolean
     _moveLinkPlayers(reason?: string): void
@@ -1189,6 +1194,35 @@ declare module 'aqualink' {
     capacity?: (node: Node) => number | null | undefined
   }
 
+  export interface NodeAttemptResult {
+    ok: boolean
+    /** Counts every attempt this node has started. */
+    generation: number
+    /** 1 for the first attempt since the node was last ready. */
+    attempt: number
+    /** What a failed attempt was waiting for; null when it succeeded. */
+    phase: 'dial' | 'ready' | 'rest' | null
+    cause:
+      | 'timeout'
+      | 'refused'
+      | 'non101'
+      | 'auth'
+      | 'http'
+      | 'closed'
+      | 'invalid'
+      | 'network'
+      | null
+    /** HTTP status of the upgrade (non101, auth) or of the REST check (http, auth). */
+    status: number | null
+    /** WebSocket close code (closed). */
+    code: number | null
+    error: string | null
+    /** Whether the ready resumed the session; null when it failed. */
+    resumed: boolean | null
+    linkGrace: boolean
+    ms: number
+  }
+
   export interface NodeLinkRestoredData {
     /** From the close to the resumed ready. */
     downMs: number
@@ -1250,10 +1284,11 @@ declare module 'aqualink' {
       NodeAgentOptions {
     resumeTimeout?: number
     autoResume?: boolean
+    /** First retry delay in ms, doubled per attempt up to 60 s. */
     reconnectTimeout?: number
     reconnectTries?: number
     infiniteReconnects?: boolean
-    /** WS handshake timeout. REST uses restTimeout. */
+    /** Deadline of one connection attempt: upgrade, ready and REST check. */
     timeout?: number
     maxPayload?: number
     skipUTF8Validation?: boolean
@@ -2266,6 +2301,8 @@ declare module 'aqualink' {
     nodeDisconnect: (node: Node, data: { code: number; reason: string }) => void
     nodeError: (node: Node, error: Error) => void
     nodeReconnect: (node: Node, data: Record<string, unknown>) => void
+    /** One per connection attempt; a failed one is also a nodeError. */
+    nodeAttempt: (node: Node, result: NodeAttemptResult) => void
     nodeCreate: (node: Node) => void
     nodeDestroy: (node: Node) => void
     nodeReady: (node: Node, data: Record<string, unknown>) => void
@@ -2513,6 +2550,7 @@ declare module 'aqualink' {
     readonly NodeError: 'nodeError'
     readonly NodeDisconnect: 'nodeDisconnect'
     readonly NodeReconnect: 'nodeReconnect'
+    readonly NodeAttempt: 'nodeAttempt'
     readonly NodeDestroy: 'nodeDestroy'
     readonly NodeReady: 'nodeReady'
     readonly NodeCustomOp: 'nodeCustomOp'
