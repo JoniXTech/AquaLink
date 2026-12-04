@@ -1024,6 +1024,11 @@ class AquaRecovery {
   _reconcileResumed(remote, current, queue, loop, savedPosition, count = null) {
     const nodeTrack = remote?.track || null
     const rest = queue.slice()
+    // A count's last play has ended: as Player#_takeLoopPlay, the loop is
+    // its `then` mode for the ended track.
+    const lastPlay = loop === LOOP_MODES.TRACK && count?.remaining === 0
+    const after =
+      lastPlay && count.then === 'queue' ? LOOP_MODES.QUEUE : loop
     if (nodeTrack) {
       const next = rest.findIndex((track) => Track.same(track, nodeTrack))
       // The same song twice in a row: a position behind the saved one means
@@ -1038,7 +1043,7 @@ class AquaRecovery {
       // reordered after the preload was sent.
       if (next >= 0) {
         const [promoted] = rest.splice(next, 1)
-        if (current && loop === LOOP_MODES.QUEUE) rest.push(current)
+        if (current && after === LOOP_MODES.QUEUE) rest.push(current)
         return {
           outcome: 'promoted',
           current: promoted,
@@ -1053,8 +1058,7 @@ class AquaRecovery {
     const displaced = nodeTrack
     if (!current && !displaced)
       return { outcome: 'idle', current: null, queue: rest, ended: null }
-    // A count's last play has ended: as Player#_takeLoopPlay, it goes on.
-    if (current && loop === LOOP_MODES.TRACK && count?.remaining !== 0) {
+    if (current && loop === LOOP_MODES.TRACK && !lastPlay) {
       return {
         outcome: 'replayed',
         current,
@@ -1064,7 +1068,7 @@ class AquaRecovery {
         play: 'current'
       }
     }
-    if (current && loop === LOOP_MODES.QUEUE) rest.push(current)
+    if (current && after === LOOP_MODES.QUEUE) rest.push(current)
     return {
       outcome: rest.length ? 'advanced' : 'ended',
       current: null,
@@ -1107,11 +1111,11 @@ class AquaRecovery {
       player._quietly(() => player.queue.add(...plan.queue))
     if (plan.ended) player.previousTracks.push(plan.ended)
     // The saved track's natural end in the gap uses up a play of a count,
-    // as trackEnd would have.
+    // as trackEnd would have; a promotion past it was the count's last play.
     if (
       plan.ended &&
-      plan.outcome !== 'promoted' &&
-      player.loop === LOOP_MODES.TRACK
+      player.loop === LOOP_MODES.TRACK &&
+      (plan.outcome !== 'promoted' || player.loopCount?.remaining === 0)
     )
       player._quietly(() => player._takeLoopPlay())
     if (plan.outcome === 'continued' || plan.outcome === 'promoted') {

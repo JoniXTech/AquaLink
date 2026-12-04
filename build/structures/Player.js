@@ -19,6 +19,11 @@ const PLAYER_STATE = Object.freeze({
 const LOOP_MODES = Object.freeze({ NONE: 0, TRACK: 1, QUEUE: 2 })
 const LOOP_MODE_NAMES = Object.freeze(['none', 'track', 'queue'])
 const LOOP_TIMES_MAX = 100
+// What a counted track loop turns into once it ends.
+const LOOP_THEN = Object.freeze({
+  none: LOOP_MODES.NONE,
+  queue: LOOP_MODES.QUEUE
+})
 const EVENT_HANDLERS = Object.freeze({
   TrackStartEvent: 'trackStart',
   TrackEndEvent: 'trackEnd',
@@ -337,8 +342,9 @@ class Player extends EventEmitter {
 
     this.volume = _functions.clamp(options.defaultVolume || 100)
     this.loop = this._parseLoop(options.loop)
-    // A counted track loop: { times, remaining }, `remaining` being the plays
-    // still to come after the current one. Null for no count.
+    // A counted track loop: { times, remaining, then }, `remaining` being the
+    // plays still to come after the current one, `then` the mode it leaves
+    // ('none' or 'queue'). Null for no count.
     this.loopCount = null
 
     const aquaOpts = aqua.options || {}
@@ -1232,13 +1238,20 @@ class Player extends EventEmitter {
   }
 
   // `times` (2 to 100, track loop only) plays the track that many times in
-  // all, counting the current play, then turns the loop off. It starts
-  // over from the current play each time it is set.
+  // all, counting the current play, then switches to `then` ('none' or
+  // 'queue'). It starts over from the current play each time it is set.
   setLoop(mode, options = {}) {
     if (this.destroyed) return this
     const idx = typeof mode === 'string' ? LOOP_MODE_NAMES.indexOf(mode) : mode
     if (idx < 0 || idx > 2) throw new Error('Invalid loop mode')
-    const times = options?.times
+    const { times, then = 'none' } = options || {}
+    if (then !== 'none' && then !== 'queue') {
+      throw new TypeError(
+        `Player.setLoop(): then must be 'none' or 'queue', got ${then}`
+      )
+    }
+    if (then !== 'none' && times == null)
+      throw new TypeError('Player.setLoop(): then needs times')
     let count = null
     if (times != null) {
       if (idx !== LOOP_MODES.TRACK)
@@ -1249,13 +1262,14 @@ class Player extends EventEmitter {
             `${LOOP_TIMES_MAX}, got ${times}`
         )
       }
-      count = { times, remaining: times - 1 }
+      count = { times, remaining: times - 1, then }
     }
     const was = this.loopCount
     if (
       this.loop === idx &&
       was?.times === count?.times &&
-      was?.remaining === count?.remaining
+      was?.remaining === count?.remaining &&
+      was?.then === count?.then
     )
       return this
     this.loop = idx
@@ -1274,12 +1288,12 @@ class Player extends EventEmitter {
   }
 
   // A natural end in track loop: true if the track plays again. A play of
-  // the count is used up first, so the last one ends with the loop off.
+  // the count is used up first, so the last one ends in the `then` mode.
   _takeLoopPlay() {
     const count = this.loopCount
     if (!count) return true
     if (count.remaining > 0) {
-      this.loopCount = { times: count.times, remaining: count.remaining - 1 }
+      this.loopCount = { ...count, remaining: count.remaining - 1 }
       this._emitLoopChange()
       return true
     }
@@ -1288,10 +1302,11 @@ class Player extends EventEmitter {
   }
 
   // A restore's write of the saved mode and count: no event, and a count
-  // that is not a valid one for track loop is dropped.
+  // that is not a valid one for track loop is dropped, and one without a
+  // valid `then` goes on to 'none'.
   _restoreLoop(loop, count) {
     this.loop = this._parseLoop(loop)
-    const { times, remaining } = count || {}
+    const { times, remaining, then } = count || {}
     this.loopCount =
       this.loop === LOOP_MODES.TRACK &&
       Number.isInteger(times) &&
@@ -1300,16 +1315,17 @@ class Player extends EventEmitter {
       Number.isInteger(remaining) &&
       remaining >= 0 &&
       remaining < times
-        ? { times, remaining }
+        ? { times, remaining, then: then === 'queue' ? 'queue' : 'none' }
         : null
   }
 
-  // A count belongs to the track it was set on: once that play is cut
-  // short, the loop is off.
+  // A count belongs to the track it was set on: once its last play ends or
+  // a play is cut short, the loop is its `then` mode.
   _endLoopCount() {
-    if (!this.loopCount) return
+    const count = this.loopCount
+    if (!count) return
     this.loopCount = null
-    this.loop = LOOP_MODES.NONE
+    this.loop = LOOP_THEN[count.then]
     this._emitLoopChange()
   }
 
@@ -1389,6 +1405,8 @@ class Player extends EventEmitter {
   }
   skip(target) {
     if (this.destroyed || !this.playing) return this
+    // Ended first, so a count going on to queue loop skips as queue loop.
+    this._endLoopCount()
 
     let idx = 0
     if (typeof target === 'number') {
