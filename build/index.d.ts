@@ -2140,10 +2140,15 @@ declare module 'aqualink' {
   export interface LoopCount {
     times: number
     remaining: number
+    then: LoopThen
   }
+  /** The mode a counted track loop leaves when it ends. */
+  export type LoopThen = 'none' | 'queue'
   export interface LoopOptions {
     /** 2 to 100, track loop only: total plays, the current one included */
     times?: number
+    /** with times: the mode after the count, default 'none' */
+    then?: LoopThen
   }
 
   export type LoadType =
