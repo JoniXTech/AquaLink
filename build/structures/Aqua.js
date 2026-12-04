@@ -1238,6 +1238,8 @@ class Aqua extends EventEmitter {
     if (!this.initiated) throw new Error('Aqua not initialized')
     const existing = this.players.get(String(options.guildId))
     if (existing && !existing.destroyed) {
+      if (options.voiceOptions !== undefined)
+        existing.voiceOptions = options.voiceOptions
       if (
         options.voiceChannel &&
         existing.voiceChannel !== options.voiceChannel
@@ -1506,6 +1508,7 @@ class Aqua extends EventEmitter {
       nw: player.nowPlayingMessage?.id || null,
       loop: player.loop,
       lc: player.loopCount,
+      vo: player.voiceOptions || undefined,
       resuming: true
     }
   }

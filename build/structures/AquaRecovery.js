@@ -238,6 +238,7 @@ class AquaRecovery {
           defaultVolume: volume,
           deaf,
           mute: !!state.mute,
+          voiceOptions: state.voiceOptions,
           resuming: true
         })
         if (current && player?.queue?.add) {
@@ -620,6 +621,7 @@ class AquaRecovery {
         defaultVolume: state.volume || 100,
         deaf: state.deaf || false,
         mute: state.mute || false,
+        voiceOptions: state.voiceOptions,
         resuming: true,
         preserveMessage: true
       })
@@ -712,7 +714,8 @@ class AquaRecovery {
       fading: player.fading ? JSON.parse(JSON.stringify(player.fading)) : null,
       crossfade: player.crossfade ? { ...player.crossfade } : null,
       ducking: !!player.ducking,
-      loudnessNormalizer: !!player.loudnessNormalizer
+      loudnessNormalizer: !!player.loudnessNormalizer,
+      voiceOptions: player.voiceOptions || null
     }
   }
 
@@ -724,6 +727,7 @@ class AquaRecovery {
       defaultVolume: state.volume || 100,
       deaf: state.deaf || false,
       mute: !!state.mute,
+      voiceOptions: state.voiceOptions,
       resuming: true
     })
   }
@@ -920,6 +924,7 @@ class AquaRecovery {
                 defaultVolume: p.vol || 65,
                 deaf: p.d ?? true,
                 mute: !!p.m,
+                voiceOptions: p.vo,
                 resuming: !!p.resuming
               })
             : existing
@@ -1093,6 +1098,7 @@ class AquaRecovery {
       defaultVolume: p.vol || 65,
       deaf: p.d ?? true,
       mute: !!p.m,
+      voiceOptions: p.vo,
       resuming: true
     })
     const volume = remote ? remote.volume : p.vol
@@ -1467,6 +1473,7 @@ class AquaRecovery {
       loop: state.loop,
       lc: state.loopCount,
       sh: state.shuffle,
+      vo: state.voiceOptions || undefined,
       vs: connection
         ? {
             sid: connection.sessionId || null,
