@@ -71,7 +71,9 @@ const _functions = {
   },
   fillVoicePayload: (payload, guildId, conn, player) => {
     payload.guildId = guildId
-    const v = payload.data.voice
+    // A new object each time: pooled payloads move between guilds, and one
+    // guild's voiceOptions must not ride along in another's.
+    const v = (payload.data.voice = { ...player?.voiceOptions })
     v.token = conn.token
     v.endpoint = conn.endpoint
     v.sessionId = conn.sessionId
@@ -466,7 +468,7 @@ class Connection {
   _makeVoiceKey() {
     const p = this._player
     const vol = p?.volume ?? 100
-    return `${this.sessionId || ''}|${this.token || ''}|${this.endpoint || ''}|${p?.voiceChannel || ''}|${vol}`
+    return `${this.sessionId || ''}|${this.token || ''}|${this.endpoint || ''}|${p?.voiceChannel || ''}|${vol}|${p?._voiceOptionsKey || ''}`
   }
 
   _scheduleVoiceUpdate() {

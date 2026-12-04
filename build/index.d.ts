@@ -365,6 +365,8 @@ declare module 'aqualink' {
     volume: number
     loop: LoopModeName | LoopMode
     loopCount: LoopCount | null
+    /** Extra voice fields, sent from the next voice update; frozen copy */
+    voiceOptions: VoiceOptions | null
     queue: Queue
     shouldDeleteMessage: boolean
     leaveOnEnd: boolean
@@ -1265,6 +1267,7 @@ declare module 'aqualink' {
     loop?: LoopModeName
     deaf?: boolean
     mute?: boolean
+    voiceOptions?: VoiceOptions | null
   }
 
   export interface ConnectionOptions {
@@ -1275,6 +1278,15 @@ declare module 'aqualink' {
     mute?: boolean
     defaultVolume?: number
     region?: DiscordVoiceRegion
+    /** Sets player.voiceOptions, on an existing player too; omit to keep */
+    voiceOptions?: VoiceOptions | null
+  }
+
+  /** Extra fields for the node's voice state; aqualink's own are refused */
+  export interface VoiceOptions {
+    /** NodeLink: highest DAVE version to offer, 0 = no DAVE */
+    maxDaveProtocolVersion?: number
+    [field: string]: unknown
   }
 
   export interface RestRequestOptions {
@@ -1860,6 +1872,7 @@ declare module 'aqualink' {
     crossfade: CrossfadeConfig | null
     ducking: boolean
     loudnessNormalizer: boolean
+    voiceOptions: VoiceOptions | null
   }
 
   export interface BrokenPlayerState extends PlayerState {
@@ -1991,6 +2004,7 @@ declare module 'aqualink' {
     n?: string | null // node that held the player
     loop?: number // loop mode, as Player.LOOP_MODES
     lc?: LoopCount | null // loop count
+    vo?: VoiceOptions // voiceOptions, when set
   }
 
   export interface TrackResolutionOptions {
