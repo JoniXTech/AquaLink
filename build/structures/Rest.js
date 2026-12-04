@@ -427,13 +427,15 @@ class Rest {
     contentType,
     statusMessage
   ) {
-    if (!buffer) return null
-    if (buffer.length > MAX_RESPONSE_SIZE) throw ERRORS.RESPONSE_TOO_LARGE
-    let result
+    // An error status is an error with or without a body (a proxy's 503, a
+    // bare 401).
+    if (!buffer && status < 400) return null
+    if (buffer?.length > MAX_RESPONSE_SIZE) throw ERRORS.RESPONSE_TOO_LARGE
+    let result = null
     try {
-      result = _functions.parseBody(buffer, contentType, false)
+      if (buffer) result = _functions.parseBody(buffer, contentType, false)
     } catch (e) {
-      throw new Error(`JSON parse error: ${e.message}`)
+      if (status < 400) throw new Error(`JSON parse error: ${e.message}`)
     }
     if (status >= 400) {
       throw _functions.createHttpError(
@@ -638,20 +640,6 @@ class Rest {
           const cl = res.headers['content-length']
           const contentType = res.headers['content-type'] || ''
 
-          if (status === 204 || cl === '0') {
-            res.resume()
-            return finish(true, null)
-          }
-
-          const clInt = cl ? parseInt(cl, 10) : 0
-          if (clInt > MAX_RESPONSE_SIZE) {
-            res.destroy(ERRORS.RESPONSE_TOO_LARGE)
-            return finish(false, ERRORS.RESPONSE_TOO_LARGE)
-          }
-
-          const encoding = _functions.getEncodingType(
-            res.headers['content-encoding']
-          )
           const finalize = (buffer) => {
             try {
               const result = this._parseResponseBuffer(
@@ -669,6 +657,21 @@ class Rest {
             }
           }
 
+          if (status === 204 || cl === '0') {
+            res.resume()
+            return finalize(null)
+          }
+
+          const clInt = cl ? parseInt(cl, 10) : 0
+          if (clInt > MAX_RESPONSE_SIZE) {
+            res.destroy(ERRORS.RESPONSE_TOO_LARGE)
+            return finish(false, ERRORS.RESPONSE_TOO_LARGE)
+          }
+
+          const encoding = _functions.getEncodingType(
+            res.headers['content-encoding']
+          )
+
           res.once('aborted', () => finish(false, ERRORS.RESPONSE_ABORTED))
           res.once('error', (e) => finish(false, e))
 
@@ -679,7 +682,7 @@ class Rest {
           ) {
             this._collectBody(res)
               .then((compressed) => {
-                if (!compressed) return finish(true, null)
+                if (!compressed) return finalize(null)
                 const decompressed = _functions.decompressSync(
                   compressed,
                   encoding
@@ -704,10 +707,7 @@ class Rest {
           }
 
           this._collectBody(stream, preallocSize, res)
-            .then((buffer) => {
-              if (!buffer) return finish(true, null)
-              finalize(buffer)
-            })
+            .then(finalize)
             .catch((e) => finish(false, e))
         }
       )
@@ -829,18 +829,6 @@ class Rest {
         const cl = rh['content-length']
         const contentType = rh['content-type'] || ''
 
-        if (status === 204 || cl === '0') {
-          req.resume()
-          return finish(true, null)
-        }
-
-        const clInt = cl ? parseInt(cl, 10) : 0
-        if (clInt > MAX_RESPONSE_SIZE) {
-          req.close(http2.constants.NGHTTP2_CANCEL)
-          return finish(false, ERRORS.RESPONSE_TOO_LARGE)
-        }
-
-        const encoding = _functions.getEncodingType(rh['content-encoding'])
         const finalize = (buffer) => {
           try {
             const result = this._parseResponseBuffer(
@@ -857,6 +845,19 @@ class Rest {
           }
         }
 
+        if (status === 204 || cl === '0') {
+          req.resume()
+          return finalize(null)
+        }
+
+        const clInt = cl ? parseInt(cl, 10) : 0
+        if (clInt > MAX_RESPONSE_SIZE) {
+          req.close(http2.constants.NGHTTP2_CANCEL)
+          return finish(false, ERRORS.RESPONSE_TOO_LARGE)
+        }
+
+        const encoding = _functions.getEncodingType(rh['content-encoding'])
+
         const decomp =
           encoding !== ENCODING_NONE
             ? _functions.createDecompressor(encoding)
@@ -870,10 +871,7 @@ class Rest {
         if (decomp) decomp.once('error', (e) => finish(false, e))
         req.once('error', (e) => finish(false, e))
         this._collectBody(stream, preallocSize, req)
-          .then((buffer) => {
-            if (!buffer) return finish(true, null)
-            finalize(buffer)
-          })
+          .then(finalize)
           .catch((e) => finish(false, e))
       })
 
