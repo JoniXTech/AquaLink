@@ -910,6 +910,9 @@ class Player extends EventEmitter {
 
     this.txId++
     this._voiceRequestChannel = voiceChannel
+    // A play deferred for voice right after this does not join again: on a
+    // failover the second join reached Discord once the first had flushed.
+    this._voiceRequestAt = Date.now()
 
     this.voiceChannel = voiceChannel
     this._armVoiceDeadline()
