@@ -75,14 +75,6 @@ const PREVIOUS_TRACKS_SIZE = 50
 const PREVIOUS_IDS_MAX = 20
 // Upper bound on an adopted player's voice handover; see _beginAdoptGuard.
 const ADOPT_GUARD_MS = 30000
-// The voice fields aqualink fills itself; voiceOptions may not set them.
-const VOICE_FIELDS = Object.freeze([
-  'token',
-  'endpoint',
-  'sessionId',
-  'channelId',
-  'resuming'
-])
 // At most one voice re-send per player for NodeLink's reconnecting events;
 // see PlayerReconnectingEvent.
 const RECONNECTING_RESEND_MS = 5000
@@ -347,9 +339,6 @@ class Player extends EventEmitter {
     this._promotion = null
     // Above 0 while a restore writes its saved state: no change events.
     this._quiet = 0
-    // Extra voice fields for the node (see the voiceOptions setter).
-    this._voiceOptions = null
-    this._voiceOptionsKey = ''
 
     this.volume = _functions.clamp(options.defaultVolume || 100)
     this.loop = this._parseLoop(options.loop)
@@ -400,30 +389,6 @@ class Player extends EventEmitter {
   set position(value) {
     this._position = value
     this.positionAt = Date.now()
-  }
-
-  // Extra fields for the node's voice state, such as NodeLink's
-  // maxDaveProtocolVersion. They go out with the next voice update (join,
-  // move, recovery), not on their own: a change alone reconnects nothing.
-  get voiceOptions() {
-    return this._voiceOptions
-  }
-
-  set voiceOptions(value) {
-    if (value != null && (typeof value !== 'object' || Array.isArray(value)))
-      throw new TypeError('voiceOptions must be an object or null')
-    for (const field of VOICE_FIELDS) {
-      if (value && Object.hasOwn(value, field))
-        throw new TypeError(`voiceOptions cannot set ${field}`)
-    }
-    const options =
-      value && Object.keys(value).length ? Object.freeze({ ...value }) : null
-    const key = options ? JSON.stringify(options) : ''
-    if (key === this._voiceOptionsKey) return
-    this._voiceOptions = options
-    this._voiceOptionsKey = key
-    // An update already waiting to go out takes the new fields with it.
-    if (this.connection?._pendingUpdate) this.connection._scheduleVoiceUpdate()
   }
 
   // After the state is set. A throwing listener is reported, never thrown
@@ -937,8 +902,6 @@ class Player extends EventEmitter {
       options.voiceChannel || this.voiceChannel
     )
     if (!voiceChannel) throw new TypeError('Voice channel required')
-    if (options.voiceOptions !== undefined)
-      this.voiceOptions = options.voiceOptions
 
     this.deaf = options.deaf !== undefined ? !!options.deaf : true
     this.mute = !!options.mute
