@@ -18,7 +18,10 @@ in rounds. Each guild is handled under its own lifecycle lock, in this order:
 4. **Rollback.** If the target's link breaks while the guild is being built,
    the next admitted target is tried. If none takes it, the guild is put back
    on the failed node as it was, without sending anything, and waits like any
-   deferred guild. The host sees a `playerMigrated` with reason `'rollback'`.
+   deferred guild. If the failed node came back on a new session meanwhile,
+   it holds nothing of the guild, so the guild is rebuilt there instead and
+   ends `rebuilt`. Either way the host sees a `playerMigrated` with reason
+   `'rollback'`.
 
 A guild nothing takes (no candidate, `admit` answered null, every target
 refused) is **deferred**: it stays held on the failed node and is tried again
@@ -30,7 +33,8 @@ fails.
 
 Deferred guilds do not depend on the broken-player snapshot or its 5-minute
 TTL: they are moved whenever a node can take them, and the failed node coming
-back resumes or rebuilds them whatever time has passed.
+back resumes or rebuilds them whatever time has passed. A destroyed (or
+removed) node's guilds are held the same way until another node takes them.
 
 ## The `admit` hook
 
@@ -80,10 +84,14 @@ aqua.on('guildRecovery', (guildId, info) => {
 | `resumed` | the failed node came back with the session; the same player carries on there |
 | `rebuilt` | the failed node came back on a new session; the guild was rebuilt there |
 | `failed` | the player had no voice channel left to recover, or the rebuild failed |
-| `cancelled` | the host ended the player before it was placed |
+| `cancelled` | the host ended the player before it was placed (seen at the next retry while the node is down) |
 
 Deferrals and rollbacks are not outcomes: the guild is still waiting. They
 show in each round's `nodeFailoverComplete` (`deferred`).
+
+A `guildRecovery`, `playerMigrated`, `nodeFailover` or `nodeFailoverComplete`
+listener that throws does not stop the move; the error is reported on
+`debug`.
 
 ## Voice
 
@@ -93,4 +101,8 @@ show in each round's `nodeFailoverComplete` (`deferred`).
   is moved and joins fresh.
 - A guild whose player has no voice channel is not moved: it ends `failed`
   and its player is destroyed.
-- A rollback and a resumed node send no join.
+- A rollback and a resumed node send no join. A rolled-back guild keeps its
+  voice credentials, so the node resuming its session gets them again like
+  any player still held there.
+- A guild whose player leaves its channel while the target is answering is
+  not moved either: the target's copy is deleted and it ends `failed`.

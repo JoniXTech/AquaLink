@@ -102,7 +102,7 @@ function setup(failoverOptions = {}) {
       }
       return {}
     }
-    node.rest._limiter = { run: (_lane, fn) => fn() }
+    node.rest._limiter = { run: (_lane, fn) => fn(), clear: () => {} }
     node.connect = async () => {}
     aqua.nodeMap.set(name, node)
     aqua._failoverState[name] = {
@@ -134,6 +134,7 @@ function setup(failoverOptions = {}) {
         p.connection.endpoint = 'c-abc01.discord.media'
         p.connection.token = `tok-${id}`
         p.connection.channelId = 'v'
+        p.connection._lastVoiceDataUpdate = Date.now()
       }
       p.current = track(`${id}-now`)
       p.playing = true
@@ -633,5 +634,170 @@ describe('lost voice', () => {
       []
     )
     assert.equal(t.completed[0].failed, 1)
+  })
+})
+
+describe('races with the failed node and the host', () => {
+  it('an idle guild accepted while the node comes back on a new session: its queue is not added twice', async () => {
+    const t = setup()
+    const alpha = t.addNode('alpha', 0)
+    const beta = t.addNode('beta', 1)
+    t.addPlayers(alpha, 1, 1)
+    const p0 = t.originals.get('1')
+    p0.current = null
+    p0.playing = false
+    // beta's acceptance waits until alpha's new session has taken its
+    // snapshot, which still holds the guild.
+    let release
+    const gate = new Promise((r) => (release = r))
+    const send = beta.rest._send
+    let held = false
+    beta.rest._send = async (...args) => {
+      if (!held && args[0] === 'PATCH') {
+        held = true
+        await gate
+      }
+      return send(...args)
+    }
+    await t.begin()
+    t.kill(alpha)
+    assert.ok(await t.until(() => held))
+    const ready = t.resume(alpha, false)
+    release()
+    await ready
+    assert.ok(await t.until(() => t.outcomes.length >= 1))
+    await sleep(100)
+    const live = t.live().filter((p) => p.guildId === '1')
+    assert.equal(live.length, 1)
+    assert.deepEqual(
+      live[0].queue.toArray().map((x) => x.info.identifier),
+      ['1-q0', '1-q1', '1-q2']
+    )
+    assert.ok(t.voicePatches('beta', '1') <= 1)
+  })
+
+  it('rolled back onto a node that came back on a new session: rebuilt there for real', async () => {
+    const t = setup()
+    const alpha = t.addNode('alpha', 0)
+    const beta = t.addNode('beta', 1)
+    t.addPlayers(alpha, 1, 1)
+    beta.delay = 30
+    let fired = false
+    t.aqua.on('playerCreate', (p) => {
+      if (p.nodes !== beta || fired) return
+      fired = true
+      t.resume(alpha, false).then(() => t.drop(beta))
+    })
+    await t.begin()
+    const before = t.sent.length
+    t.kill(alpha)
+    assert.ok(await t.until(() => t.outcomes.length >= 1))
+    await sleep(50)
+    assert.deepEqual(
+      t.outcomeOf('1').map((o) => [o.outcome, o.to]),
+      [['rebuilt', 'alpha']]
+    )
+    const p = t.aqua.players.get('1')
+    assert.equal(p.nodes, alpha)
+    // The new session was told about the guild.
+    const toAlpha = t.sent
+      .slice(before)
+      .filter((s) => s.node === 'alpha' && s.guildId === '1')
+    assert.ok(toAlpha.some((s) => s.method === 'PATCH'))
+    t.assertSingleOwners()
+  })
+
+  it('a rolled-back copy sends its voice again when the node resumes', async () => {
+    const t = setup()
+    const alpha = t.addNode('alpha', 0)
+    const beta = t.addNode('beta', 1)
+    t.addPlayers(alpha, 1, 1)
+    t.aqua.on('playerCreate', (p) => {
+      if (p.nodes === beta) t.drop(beta)
+    })
+    await t.begin()
+    t.drop(alpha)
+    assert.ok(await t.until(() => t.completed.length >= 1))
+    assert.deepEqual(t.completed[0].deferred, ['1'])
+    await t.resume(alpha)
+    assert.ok(await t.until(() => t.voicePatches('alpha', '1') >= 1))
+  })
+
+  it('the voice channel goes while the target accepts: failed, its copy there deleted', async () => {
+    const t = setup()
+    const alpha = t.addNode('alpha', 0)
+    const beta = t.addNode('beta', 1)
+    t.addPlayers(alpha, 1, 1)
+    const send = beta.rest._send
+    beta.rest._send = async (...args) => {
+      const p = t.aqua.players.get('1')
+      if (p) p.voiceChannel = null
+      return send(...args)
+    }
+    await t.begin()
+    t.kill(alpha)
+    assert.ok(await t.until(() => t.outcomes.length >= 1))
+    await sleep(30)
+    assert.deepEqual(t.outcomeOf('1').map((o) => o.outcome), ['failed'])
+    // Within the round that admitted it, not left for the next one.
+    assert.deepEqual(
+      t.completed[0].failures.map((f) => f.reason),
+      ['No voice channel to recover']
+    )
+    assert.equal(t.aqua._recovery._recoveries.size, 0)
+    assert.equal(t.aqua._recovery._reserved.size, 0)
+    assert.ok(t.sent.some((s) => s.node === 'beta' && s.method === 'DELETE'))
+    assert.equal(t.created.filter((c) => c.node === 'beta').length, 0)
+  })
+
+  it('a destroyed node: its deferred guilds move once a node is up', async () => {
+    const t = setup()
+    const alpha = t.addNode('alpha', 0)
+    const beta = t.addNode('beta', 1)
+    beta.connected = false
+    t.addPlayers(alpha, 1, 2)
+    await t.begin()
+    alpha.connected = false
+    alpha.destroy()
+    assert.ok(await t.until(() => t.completed.length >= 1))
+    assert.deepEqual(t.completed[0].deferred.sort(), ['1', '2'])
+    beta.connected = true
+    assert.ok(await t.until(() => t.outcomes.length >= 2))
+    assert.deepEqual(t.placement(), { beta: 2 })
+    t.assertSingleOwners()
+  })
+
+  it('the host ends a deferred player while the node is still down: cancelled', async () => {
+    const t = setup()
+    const alpha = t.addNode('alpha', 0)
+    const beta = t.addNode('beta', 1)
+    beta.connected = false
+    t.addPlayers(alpha, 1, 2)
+    await t.begin()
+    t.kill(alpha)
+    assert.ok(await t.until(() => t.completed.length >= 1))
+    await t.aqua.destroyPlayer('1')
+    assert.ok(await t.until(() => t.outcomes.length >= 1))
+    assert.deepEqual(t.outcomeOf('1').map((o) => o.outcome), ['cancelled'])
+    assert.deepEqual(t.outcomeOf('2'), [])
+  })
+
+  it('a host listener that throws does not break a move', async () => {
+    const t = setup({ capacity: () => 100 })
+    const alpha = t.addNode('alpha', 0)
+    t.addNode('beta', 1)
+    t.addPlayers(alpha, 1, 3)
+    t.aqua.on('guildRecovery', () => {
+      throw new Error('host bug')
+    })
+    t.aqua.on('playerMigrated', () => {
+      throw new Error('host bug')
+    })
+    await t.begin()
+    t.kill(alpha)
+    assert.ok(await t.until(() => t.outcomes.length >= 3))
+    assert.deepEqual(t.placement(), { beta: 3 })
+    assert.equal(t.aqua._recovery._reserved.size, 0)
+    t.assertSingleOwners()
   })
 })

@@ -303,7 +303,7 @@ class AquaRecovery {
     ) {
       // A node that drops again within the cooldown still has its players
       // tried, by the deferred retry, rather than left on it.
-      if (failedNode._hasLivePlayers?.()) this._deferRetry(failedNode)
+      if (this._heldPlayers(failedNode).length) this._deferRetry(failedNode)
       return
     }
     if (state.attempts >= this.aqua.failoverOptions.maxFailoverAttempts) return
@@ -335,10 +335,7 @@ class AquaRecovery {
   // round is always reported, even when nothing can take a guild; a retry
   // round only once a guild is placed or fails.
   async _moveNodePlayers(failedNode, retry = false) {
-    const players = []
-    for (const player of failedNode.players || []) {
-      if (!player.destroyed) players.push(player)
-    }
+    const players = this._heldPlayers(failedNode)
     if (!players.length) return
     const round = { from: failedNode, announced: false, counts: new Map() }
     if (!retry) this._announce(round)
@@ -357,7 +354,7 @@ class AquaRecovery {
       }
     }
     if (round.announced) {
-      this.aqua.emit(
+      this._emit(
         AqualinkEvents.NodeFailoverComplete,
         failedNode,
         moved,
@@ -375,7 +372,27 @@ class AquaRecovery {
   _announce(round) {
     if (round.announced) return
     round.announced = true
-    this.aqua.emit(AqualinkEvents.NodeFailover, round.from)
+    this._emit(AqualinkEvents.NodeFailover, round.from)
+  }
+
+  // A failed node's players still waiting, from the host's map: a destroyed
+  // node's own list is cleared, its players are not.
+  _heldPlayers(node) {
+    const held = []
+    for (const player of this.aqua.players.values()) {
+      if (player.nodes === node && !player.destroyed) held.push(player)
+    }
+    return held
+  }
+
+  // Host listeners run inside a guild's move; one that throws must not
+  // leave the move half done.
+  _emit(event, ...args) {
+    try {
+      this.aqua.emit(event, ...args)
+    } catch (error) {
+      reportSuppressedError(this.aqua, `failover.${event}`, error)
+    }
   }
 
   _deferRetry(failedNode) {
@@ -391,23 +408,45 @@ class AquaRecovery {
   }
 
   async _retryDeferred(failedNode) {
+    // Back: its ready handling owns the players now. A destroyed or
+    // replaced node keeps its players until a round places them.
+    if (failedNode.isUsable) return
     const id = failedNode.name || failedNode.host
-    // Back, or removed: its ready or destroy handling owns the players now.
-    if (
-      failedNode.isDestroyed ||
-      failedNode.isUsable ||
-      this.aqua.nodeMap.get(id) !== failedNode
-    )
+    if (this._stateFor(id).failoverInProgress) {
+      this._deferRetry(failedNode)
       return
-    if (
-      this._stateFor(id).failoverInProgress ||
-      failedNode.inLinkGrace ||
-      !this._hasFailoverTarget(failedNode)
-    ) {
-      if (failedNode._hasLivePlayers()) this._deferRetry(failedNode)
+    }
+    await this._sweep(failedNode)
+    if (!this._heldPlayers(failedNode).length) {
+      if (!this.aqua.nodeMap.has(id)) this._deleteState(id)
+      return
+    }
+    if (failedNode.inLinkGrace || !this._hasFailoverTarget(failedNode)) {
+      this._deferRetry(failedNode)
       return
     }
     await this._runRound(failedNode, true)
+  }
+
+  // Guilds held on a node still down whose player went meanwhile: ended by
+  // the host, or placed by something else. Under each guild's lock, so a
+  // move in progress is not taken for either.
+  async _sweep(node) {
+    const guilds = []
+    for (const [guildId, record] of this._recoveries) {
+      if (record.from === node) guilds.push(guildId)
+    }
+    await Promise.all(
+      guilds.map((guildId) =>
+        this.withGuildLifecycleLock(guildId, 'failover-sweep', () => {
+          if (this._recoveries.get(guildId)?.from !== node) return
+          const player = this.aqua.players.get(guildId)
+          if (!player || player.destroyed) this._close(guildId, 'cancelled')
+          else if (player.nodes !== node)
+            this._close(guildId, 'moved', { to: player.nodes })
+        })
+      )
+    )
   }
 
   // Asked at every admission: a node's link can break during a failover,
@@ -632,15 +671,7 @@ class AquaRecovery {
       if (player !== listed && from.isUsable && !from.inLinkGrace) return null
       const record = this._open(guildId, from, player)
       record.rounds++
-      if (!player.voiceChannel) {
-        // Out of its channel: nothing to rebuild a player for.
-        this._announce(round)
-        await this.aqua.destroyPlayer(guildId)
-        from._leaveCopy?.(guildId)
-        const error = new Error('No voice channel to recover')
-        this._close(guildId, 'failed', { error })
-        throw error
-      }
+      if (!player.voiceChannel) return this._endWithoutChannel(round, guildId)
 
       const tried = []
       const { maxRetries, retryDelay } = this.aqua.failoverOptions
@@ -678,43 +709,44 @@ class AquaRecovery {
               target._leaveCopy?.(guildId, copy)
               return null
             }
+            // Left its channel while the target answered.
+            if (!player.voiceChannel) {
+              target._leaveCopy?.(guildId, copy)
+              return this._endWithoutChannel(round, guildId)
+            }
             retired = this._retire(player)
           }
-          const drops = target._linkDrops
-          const newPlayer = this.createPlayerOnNode(target, retired.state)
+          // Released as its player is created (synchronously, in _build),
+          // which counts against the node from then on.
           this._reserve(target, -1)
           reserved = false
+          let newPlayer
           try {
-            this._applyVoiceBootstrap(newPlayer, retired.oldVoice)
-            await this.restorePlayerState(newPlayer, retired.state)
-            // Its requests were dropped when the link broke (they may not
-            // wait inside this lock), so what the node holds is partial.
-            if (!target.isUsable || target._linkDrops !== drops) {
-              throw new Error(`Link to ${target.name} broke during the move`)
-            }
+            newPlayer = await this._build(target, retired)
           } catch (error) {
             lastError = error
-            newPlayer.destroy?.(RETIRE)
             target._leaveCopy?.(guildId, copy)
             tried.push(target)
             continue
           }
-          if (retired.oldMessage)
-            newPlayer.nowPlayingMessage = retired.oldMessage
           from._leaveCopy?.(guildId)
-          this.aqua.emit(
-            AqualinkEvents.PlayerMigrated,
-            player,
-            newPlayer,
-            target,
-            'failover'
-          )
-          this._close(guildId, 'moved', { to: target })
+          this._commit(guildId, retired, newPlayer, 'failover', 'moved')
           placed = true
           return newPlayer
         } finally {
           if (reserved) this._reserve(target, -1)
           if (!placed) round.counts.set(target, round.counts.get(target) - 1)
+        }
+      }
+      // Back on a new session while the guild was being moved: that session
+      // holds nothing of it, so it is rebuilt there rather than put back.
+      if (retired && from.isUsable && !from.inLinkGrace && !from.resumed) {
+        try {
+          const rebuilt = await this._build(from, retired)
+          this._commit(guildId, retired, rebuilt, 'rollback', 'rebuilt')
+          return rebuilt
+        } catch (error) {
+          lastError = error
         }
       }
       if (retired) {
@@ -739,6 +771,45 @@ class AquaRecovery {
     })
   }
 
+  // Out of its channel: nothing to rebuild a player for.
+  async _endWithoutChannel(round, guildId) {
+    this._announce(round)
+    await this.aqua.destroyPlayer(guildId)
+    round.from._leaveCopy?.(guildId)
+    const error = new Error('No voice channel to recover')
+    this._close(guildId, 'failed', { error })
+    throw error
+  }
+
+  // The retired guild built on `node`: voice, queue, filters, position.
+  // Throws, with nothing of it left here, if that failed.
+  async _build(node, { state, oldVoice }) {
+    const drops = node._linkDrops
+    let player = null
+    try {
+      player = this.createPlayerOnNode(node, state)
+      this._applyVoiceBootstrap(player, oldVoice)
+      await this.restorePlayerState(player, state)
+      // Its requests were dropped when the link broke (they may not wait
+      // inside this lock), so what the node holds is partial.
+      if (!node.isUsable || node._linkDrops !== drops) {
+        throw new Error(`Link to ${node.name} broke during the move`)
+      }
+      return player
+    } catch (error) {
+      player?.destroy?.(RETIRE)
+      throw error
+    }
+  }
+
+  _commit(guildId, retired, player, reason, outcome) {
+    if (retired.oldMessage) player.nowPlayingMessage = retired.oldMessage
+    const node = player.nodes
+    const old = retired.player
+    this._emit(AqualinkEvents.PlayerMigrated, old, player, node, reason)
+    this._close(guildId, outcome, { to: node })
+  }
+
   // Captures the player and retires it, keeping what the host still holds
   // (its message, its tracks) and the node's copy, which stays until the
   // guild is committed elsewhere.
@@ -752,7 +823,9 @@ class AquaRecovery {
           ep: connection.endpoint,
           tok: connection.token,
           reg: connection.region,
-          cid: connection.channelId
+          cid: connection.channelId,
+          // A rolled-back copy resends these on a resume only while fresh.
+          at: connection._lastVoiceDataUpdate
         }
       : null
     const oldMessage = player.nowPlayingMessage || null
@@ -784,6 +857,7 @@ class AquaRecovery {
       connection.region = oldVoice.reg || null
       connection.channelId = oldVoice.cid || null
       connection._lastEndpoint = oldVoice.ep || null
+      connection._lastVoiceDataUpdate = oldVoice.at || 0
     }
     player._quietly(() => {
       this._applyHeldState(player, state)
@@ -803,13 +877,8 @@ class AquaRecovery {
     })
     if (oldMessage) player.nowPlayingMessage = oldMessage
     record.player = player
-    this.aqua.emit(
-      AqualinkEvents.PlayerMigrated,
-      oldPlayer,
-      player,
-      from,
-      'rollback'
-    )
+    const event = AqualinkEvents.PlayerMigrated
+    this._emit(event, oldPlayer, player, from, 'rollback')
     return player
   }
 
@@ -833,7 +902,7 @@ class AquaRecovery {
     if (!record) return
     this._recoveries.delete(guildId)
     const name = (node) => node?.name || node?.host || null
-    this.aqua.emit(AqualinkEvents.GuildRecovery, guildId, {
+    this._emit(AqualinkEvents.GuildRecovery, guildId, {
       outcome,
       from: name(record.from),
       to: name(to),
@@ -1243,6 +1312,9 @@ class AquaRecovery {
       try {
         const existing = this.aqua.players.get(gId)
         if (existing?.playing && !existing.destroyed) return true
+        // From a node's snapshot: its session's players were all ended, so a
+        // live one was placed since (a failover's, or the host's).
+        if (preferredNode && existing && !existing.destroyed) return true
         if (existing?.destroyed) this.aqua.players.delete(gId)
 
         // A resumed session can still be playing this guild for the process
