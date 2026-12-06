@@ -218,12 +218,9 @@ declare module 'aqualink' {
     ): Promise<Player>
     _migratePlayersOptimized(
       players: Player[],
-      availableNodes: Node[]
+      round: FailoverRound
     ): Promise<MigrationResult[]>
-    _migratePlayer(
-      player: Player,
-      pickNode: () => Node
-    ): Promise<Player | null>
+    _migratePlayer(player: Player, round: FailoverRound): Promise<unknown>
     _capturePlayerState(player: Player): PlayerState | null
     _createPlayerOnNode(
       targetNode: Node,
@@ -370,8 +367,6 @@ declare module 'aqualink' {
     volume: number
     loop: LoopModeName | LoopMode
     loopCount: LoopCount | null
-    /** Extra voice fields, sent from the next voice update; frozen copy */
-    voiceOptions: VoiceOptions | null
     queue: Queue
     shouldDeleteMessage: boolean
     leaveOnEnd: boolean
@@ -805,7 +800,10 @@ declare module 'aqualink' {
      * Updates a player via REST
      * @param options Update options
      */
-    updatePlayer(options: UpdatePlayerOptions): Promise<unknown>
+    updatePlayer(
+      options: UpdatePlayerOptions,
+      requestOptions?: RestRequestOptions | null
+    ): Promise<unknown>
 
     /**
      * Destroys a player via REST
@@ -1192,6 +1190,57 @@ declare module 'aqualink' {
      * on the failed node (reported as `deferred`) and is tried again.
      */
     capacity?: (node: Node) => number | null | undefined
+    /** Picks a failed guild's target from candidates; null defers it. */
+    admit?:
+      | ((request: AdmissionRequest) => AdmissionAnswer | Promise<AdmissionAnswer>)
+      | null
+    /** How long admit may take before its signal aborts. Default 5000. */
+    admitTimeoutMs?: number
+    /** How long an admitted node may take to accept the guild. Default 5000. */
+    transferTimeoutMs?: number
+  }
+
+  export type AdmissionAnswer = Node | null | undefined
+
+  export interface AdmissionRequest {
+    guildId: string
+    /** The failed node the guild's player is still held on. */
+    from: Node
+    /** Usable, within capacity, not tried yet; best first. */
+    candidates: Node[]
+    /** Nodes that failed to take this guild earlier in the round. */
+    tried: Node[]
+    /** Aborted at admitTimeoutMs, or when the player is ended meanwhile. */
+    signal: AbortSignal
+  }
+
+  export type GuildRecoveryOutcome =
+    | 'moved' // committed on another node
+    | 'resumed' // the failed node came back with the guild's player
+    | 'rebuilt' // the failed node came back on a new session; rebuilt there
+    | 'failed' // nothing to rebuild (no voice channel), or the rebuild failed
+    | 'cancelled' // the host ended the player first
+
+  export interface GuildRecoveryInfo {
+    outcome: GuildRecoveryOutcome
+    /** Name of the node the guild failed on. */
+    from: string | null
+    /** Name of the node it ended on, when it has one. */
+    to: string | null
+    /** Targets that were asked to accept it. */
+    attempts: number
+    /** Failover rounds it was in. */
+    rounds: number
+    /** From its first round to this outcome. */
+    ms: number
+    error: string | null
+  }
+
+  /** @internal One failover round of a failed node. */
+  export interface FailoverRound {
+    from: Node
+    announced: boolean
+    counts: Map<Node, number>
   }
 
   export interface NodeAttemptResult {
@@ -1302,7 +1351,8 @@ declare module 'aqualink' {
     loop?: LoopModeName
     deaf?: boolean
     mute?: boolean
-    voiceOptions?: VoiceOptions | null
+    /** false: no voice join is sent; the node already has the connection. */
+    join?: boolean
   }
 
   export interface ConnectionOptions {
@@ -1313,15 +1363,6 @@ declare module 'aqualink' {
     mute?: boolean
     defaultVolume?: number
     region?: DiscordVoiceRegion
-    /** Sets player.voiceOptions, on an existing player too; omit to keep */
-    voiceOptions?: VoiceOptions | null
-  }
-
-  /** Extra fields for the node's voice state; aqualink's own are refused */
-  export interface VoiceOptions {
-    /** NodeLink: highest DAVE version to offer, 0 = no DAVE */
-    maxDaveProtocolVersion?: number
-    [field: string]: unknown
   }
 
   export interface RestRequestOptions {
@@ -1907,7 +1948,6 @@ declare module 'aqualink' {
     crossfade: CrossfadeConfig | null
     ducking: boolean
     loudnessNormalizer: boolean
-    voiceOptions: VoiceOptions | null
   }
 
   export interface BrokenPlayerState extends PlayerState {
@@ -2039,7 +2079,6 @@ declare module 'aqualink' {
     n?: string | null // node that held the player
     loop?: number // loop mode, as Player.LOOP_MODES
     lc?: LoopCount | null // loop count
-    vo?: VoiceOptions // voiceOptions, when set
   }
 
   export interface TrackResolutionOptions {
@@ -2215,7 +2254,11 @@ declare module 'aqualink' {
 
   export type LoadBalancerStrategy = 'leastLoad' | 'leastRest' | 'random'
   /** Why a player moved; callers of movePlayerToNode pass their own. */
-  export type MigrationReason = 'failover' | 'region' | (string & {})
+  export type MigrationReason =
+    | 'failover'
+    | 'rollback' // a failover's move broke: back on the failed node
+    | 'region'
+    | (string & {})
 
   export type NodeSelectReason =
     | 'player'
@@ -2310,12 +2353,14 @@ declare module 'aqualink' {
     nodeFailover: (node: Node) => void
     /** The node's link came back inside its grace; nothing was moved. */
     nodeLinkRestored: (node: Node, data: NodeLinkRestoredData) => void
+    /** Once per guild a failover took up, when its recovery ends. */
+    guildRecovery: (guildId: string, info: GuildRecoveryInfo) => void
     nodeFailoverComplete: (
       node: Node,
       successful: number,
       failed: number,
       failures: FailoverFailure[],
-      /** Guild ids left on the node for a later round (no node had room). */
+      /** Guild ids left on the node for a later round (none took them). */
       deferred: string[]
     ) => void
     nodeConnectionStatus: (
@@ -2557,6 +2602,7 @@ declare module 'aqualink' {
     readonly NodeFailover: 'nodeFailover'
     readonly NodeFailoverComplete: 'nodeFailoverComplete'
     readonly NodeLinkRestored: 'nodeLinkRestored'
+    readonly GuildRecovery: 'guildRecovery'
     readonly Debug: 'debug'
     readonly Error: 'error'
     readonly PlayerCreate: 'playerCreate'

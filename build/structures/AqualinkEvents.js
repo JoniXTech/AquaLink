@@ -28,6 +28,7 @@ const AqualinkEvents = {
   NodeFailover: 'nodeFailover',
   NodeFailoverComplete: 'nodeFailoverComplete',
   NodeLinkRestored: 'nodeLinkRestored',
+  GuildRecovery: 'guildRecovery',
   Debug: 'debug',
   Error: 'error',
   PlayerCreate: 'playerCreate',
