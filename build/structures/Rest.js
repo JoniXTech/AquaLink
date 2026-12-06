@@ -890,12 +890,13 @@ class Rest {
     })
   }
 
-  async updatePlayer({ guildId, data, noReplace = false }) {
+  async updatePlayer({ guildId, data, noReplace = false }, options = null) {
     const gen = this._sessionGeneration
     return this.makeRequest(
       'PATCH',
       `${this._getSessionPath(gen)}/players/${guildId}?noReplace=${noReplace}`,
-      data
+      data,
+      options
     )
   }
 

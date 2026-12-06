@@ -94,7 +94,12 @@ const DEFAULT_OPTIONS = Object.freeze({
     maxFailoverAttempts: 5,
     // How long a node whose socket broke (1006) keeps its players while it
     // is reconnected. 0 moves them at once.
-    linkGraceMs: 5000
+    linkGraceMs: 5000,
+    // Picks a failed node's guild's target; see docs/guild-recovery.md.
+    admit: null,
+    admitTimeoutMs: 5000,
+    // How long a target may take to accept a guild before the next is tried.
+    transferTimeoutMs: 5000
   }),
   maxQueueSave: 10,
   persistTracks: 'uri',
@@ -593,6 +598,7 @@ class Aqua extends EventEmitter {
                 p.connection.resendVoiceUpdate()
               })
             )
+          this._recovery?.nodeResumed(node)
           return
         }
         queueMicrotask(() => {
@@ -1147,12 +1153,12 @@ class Aqua extends EventEmitter {
     return this._recovery.handleNodeFailover(failedNode)
   }
 
-  async _migratePlayersOptimized(players, nodes) {
-    return this._recovery.migratePlayersOptimized(players, nodes)
+  async _migratePlayersOptimized(players, round) {
+    return this._recovery.migratePlayersOptimized(players, round)
   }
 
-  async _migratePlayer(player, pickNode) {
-    return this._recovery.migratePlayer(player, pickNode)
+  async _migratePlayer(player, round) {
+    return this._recovery.migratePlayer(player, round)
   }
 
   _regionMatches(configuredRegion, extractedRegion) {
@@ -1297,7 +1303,9 @@ class Aqua extends EventEmitter {
     this._playerJoinedAt.set(player, Date.now())
     this._invalidateCache()
     player.once('destroy', () => this._handlePlayerDestroy(player))
-    player.connect(options)
+    // join: false builds a player for a voice connection that already
+    // exists on its node (recovery's rollback): Discord is not asked again.
+    if (options.join !== false) player.connect(options)
     this.emit(AqualinkEvents.PlayerCreate, player)
     return player
   }

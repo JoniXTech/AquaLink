@@ -1462,9 +1462,10 @@ class Node {
   // A guild's player was moved off this node without a DELETE. Ended now if
   // the node can be reached, else when its session comes back resumed (a
   // new session no longer has it).
-  _leaveCopy(guildId) {
+  // options go to the DELETE (a recovery bounds it by its own deadline).
+  _leaveCopy(guildId, options = null) {
     const id = String(guildId)
-    if (this.isUsable && !this.inLinkGrace) this._endCopy(id)
+    if (this.isUsable && !this.inLinkGrace) this._endCopy(id, options)
     else this._leftCopies.add(id)
   }
 
@@ -1477,8 +1478,8 @@ class Node {
     }
   }
 
-  _endCopy(guildId) {
-    this.rest.destroyPlayer(guildId).catch((err) =>
+  _endCopy(guildId, options = null) {
+    this.rest.destroyPlayer(guildId, options).catch((err) =>
       this._emitDebug(
         () =>
           `Could not end the copy of guild ${guildId} left on ${this.name}: ${_functions.errMsg(err)}`
