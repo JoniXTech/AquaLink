@@ -1,6 +1,7 @@
-// The voice PATCH a node gets: exactly aqualink's own fields, on a join, a
-// move and a failover. Real Aqua, Node, Rest, Connection and AquaRecovery;
-// only each node's HTTP send is stubbed.
+// The voice PATCH a node gets on a join, a move and a failover: aqualink's
+// own fields, plus the player's voiceOptions when it has any. Real Aqua,
+// Node, Rest, Connection and AquaRecovery; only each node's HTTP send is
+// stubbed.
 const { describe, it } = require('node:test')
 const assert = require('node:assert/strict')
 const repo = process.env.AQUALINK || require('node:path').join(__dirname, '..')
@@ -75,27 +76,48 @@ function setup() {
   return { aqua, addNode, sent, voiceUp, voicePatches }
 }
 
-const expected = (resuming, volume = 100) => ({
+const NO_DAVE = { maxDaveProtocolVersion: 0 }
+const expected = (resuming, options = {}) => ({
   voice: {
+    ...options,
     token: 'tok-1',
     endpoint: 'c-abc01.discord.media',
     sessionId: 'sess-1',
     channelId: 'v',
     resuming
   },
-  volume
+  volume: 100
 })
 
+// Moved to beta, then failed over to gamma: each new node's voice PATCH.
+async function moveAndFailOver(t, voiceOptions) {
+  const alpha = t.addNode('alpha', 1)
+  const beta = t.addNode('beta', 2)
+  const gamma = t.addNode('gamma', 3)
+  t.aqua.createConnection({ guildId: '1', voiceChannel: 'v', voiceOptions })
+  t.voiceUp('1')
+  await sleep(FLUSH)
+  await t.aqua.movePlayerToNode('1', beta, 'test')
+  await sleep(FLUSH)
+  const [moved] = t.voicePatches('beta')
+
+  alpha.connected = false
+  beta.connected = false
+  beta._moveLinkPlayers('node_down')
+  const until = Date.now() + 2000
+  while (!t.voicePatches('gamma').length && Date.now() < until)
+    await sleep(5)
+  const [failedOver] = t.voicePatches('gamma')
+  assert.equal(t.aqua.players.get('1').nodes, gamma)
+  return { moved, failedOver }
+}
+
 describe('the voice payload', () => {
-  it('a join sends only aqualink fields, a stray voiceOptions is ignored', async () => {
+  it('a join without voiceOptions sends only aqualink fields', async () => {
     const t = setup()
     t.addNode('alpha', 1)
-    const p = t.aqua.createConnection({
-      guildId: '1',
-      voiceChannel: 'v',
-      voiceOptions: { maxDaveProtocolVersion: 0 }
-    })
-    assert.equal(p.voiceOptions, undefined)
+    const p = t.aqua.createConnection({ guildId: '1', voiceChannel: 'v' })
+    assert.equal(p.voiceOptions, null)
     t.voiceUp('1')
     await sleep(FLUSH)
     const patches = t.voicePatches('alpha')
@@ -103,28 +125,32 @@ describe('the voice payload', () => {
     assert.deepEqual(patches[0].body, expected(false))
   })
 
-  it('a move and a failover send the same payload to the new node', async () => {
+  it('a join with voiceOptions adds exactly its fields', async () => {
     const t = setup()
-    const alpha = t.addNode('alpha', 1)
-    const beta = t.addNode('beta', 2)
-    const gamma = t.addNode('gamma', 3)
-    t.aqua.createConnection({ guildId: '1', voiceChannel: 'v' })
+    t.addNode('alpha', 1)
+    t.aqua.createConnection({
+      guildId: '1',
+      voiceChannel: 'v',
+      voiceOptions: NO_DAVE
+    })
     t.voiceUp('1')
     await sleep(FLUSH)
-    await t.aqua.movePlayerToNode('1', beta, 'test')
-    await sleep(FLUSH)
-    const [moved] = t.voicePatches('beta')
-    assert.deepEqual(moved.body, expected(true))
+    const patches = t.voicePatches('alpha')
+    assert.equal(patches.length, 1)
+    assert.deepEqual(patches[0].body, expected(false, NO_DAVE))
+  })
 
-    alpha.connected = false
-    beta.connected = false
-    beta._moveLinkPlayers('node_down')
-    const until = Date.now() + 2000
-    while (!t.voicePatches('gamma').length && Date.now() < until)
-      await sleep(5)
-    const [failedOver] = t.voicePatches('gamma')
+  it('a move and a failover send the same payload to the new node', async () => {
+    const { moved, failedOver } = await moveAndFailOver(setup())
+    assert.deepEqual(moved.body, expected(true))
     assert.ok(failedOver, 'no voice PATCH on gamma')
     assert.deepEqual(failedOver.body, expected(true))
-    assert.equal(t.aqua.players.get('1').nodes, gamma)
+  })
+
+  it('a move and a failover carry voiceOptions to the new node', async () => {
+    const { moved, failedOver } = await moveAndFailOver(setup(), NO_DAVE)
+    assert.deepEqual(moved.body, expected(true, NO_DAVE))
+    assert.ok(failedOver, 'no voice PATCH on gamma')
+    assert.deepEqual(failedOver.body, expected(true, NO_DAVE))
   })
 })

@@ -723,6 +723,29 @@ describe('races with the failed node and the host', () => {
     assert.ok(await t.until(() => t.voicePatches('alpha', '1') >= 1))
   })
 
+  it('a rolled-back copy keeps its voiceOptions and sends them on the resume', async () => {
+    const t = setup()
+    const alpha = t.addNode('alpha', 0)
+    const beta = t.addNode('beta', 1)
+    t.addPlayers(alpha, 1, 1)
+    t.originals.get('1').voiceOptions = { maxDaveProtocolVersion: 0 }
+    t.aqua.on('playerCreate', (p) => {
+      if (p.nodes === beta) t.drop(beta)
+    })
+    await t.begin()
+    t.drop(alpha)
+    assert.ok(await t.until(() => t.completed.length >= 1))
+    const back = t.aqua.players.get('1')
+    assert.notEqual(back, t.originals.get('1'))
+    assert.deepEqual(back.voiceOptions, { maxDaveProtocolVersion: 0 })
+    await t.resume(alpha)
+    assert.ok(await t.until(() => t.voicePatches('alpha', '1') >= 1))
+    const patch = t.sent.findLast(
+      (s) => s.node === 'alpha' && s.method === 'PATCH' && s.body?.voice
+    )
+    assert.equal(patch.body.voice.maxDaveProtocolVersion, 0)
+  })
+
   it('the voice channel goes while the target accepts: failed, its copy there deleted', async () => {
     const t = setup()
     const alpha = t.addNode('alpha', 0)
