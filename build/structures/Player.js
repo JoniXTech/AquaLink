@@ -83,9 +83,6 @@ const VOICE_FIELDS = Object.freeze([
   'channelId',
   'resuming'
 ])
-// At most one voice re-send per player for NodeLink's reconnecting events;
-// see PlayerReconnectingEvent.
-const RECONNECTING_RESEND_MS = 5000
 const AUTOPLAY_MAX = 3
 const BATCHER_POOL_SIZE = 2
 const INVALID_LOADS = new Set(['error', 'empty', 'LOAD_FAILED', 'NO_MATCHES'])
@@ -383,7 +380,6 @@ class Player extends EventEmitter {
     })
 
     this._voiceRequestAt = 0
-    this._reconnectingResendAt = 0
     this._voiceRequestChannel = null
     this._lastVoiceUpTraceAt = 0
     this._lastPlayerUpdateAt = Date.now()
@@ -2163,26 +2159,12 @@ class Player extends EventEmitter {
       AqualinkEvents.PlayerReconnectingEvent,
       payload
     )
-    // NodeLink sends this twice per reconnect of its voice socket, and again
-    // on every round of a reconnect loop. It is reconnecting with the
-    // credentials it already has, so one unforced re-send per few seconds is
-    // enough; only a connection with no credentials to send forces, which
-    // asks Discord for them.
-    const now = Date.now()
-    const conn = this.connection
-    if (conn && now - this._reconnectingResendAt >= RECONNECTING_RESEND_MS) {
-      this._reconnectingResendAt = now
-      if (!conn.resendVoiceUpdate()) conn.resendVoiceUpdate(true)
-    } else if (conn && this.aqua?.debugTrace) {
-      this.aqua._trace('player.reconnecting.coalesced', {
-        guildId: this.guildId
-      })
-    }
+    this._lifecycleController?.nodeReconnecting()
     this.aqua.emit(AqualinkEvents.PlayerReconnect, this, { resuming: true })
   }
 
-  _armVoiceDeadline(ms, ifNone = false, check = false) {
-    this._lifecycleController?.armVoiceDeadline(ms, ifNone, check)
+  _armVoiceDeadline(ms, ifNone = false, kind = null) {
+    this._lifecycleController?.armVoiceDeadline(ms, ifNone, kind)
   }
 
   _awaitVoiceServer() {
