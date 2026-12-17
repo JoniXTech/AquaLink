@@ -377,7 +377,7 @@ declare module 'aqualink' {
     connected: boolean
     destroyed: boolean
     /**
-     * A rejoin got no new voice credentials, so it left the channel and is
+     * Voice needed a new voice server, so it left the channel and is
      * joining again. The bot's own voice state with no channel is that leave,
      * not a disconnect: don't end the player over it while this is true.
      */
@@ -631,7 +631,11 @@ declare module 'aqualink' {
     _handlePlayerUpdate(packet: Record<string, unknown>): void
     _handleEvent(payload: Record<string, unknown>): Promise<void>
     _voiceWatchdog(): Promise<void>
-    _armVoiceDeadline(ms?: number, ifNone?: boolean): void
+    _armVoiceDeadline(
+      ms?: number,
+      ifNone?: boolean,
+      kind?: 'check' | 'stall' | null
+    ): void
     _awaitVoiceServer(): void
     _getAutoplayTrack(
       sourceName: string,
@@ -2043,8 +2047,8 @@ declare module 'aqualink' {
     fresh?: true
     code?: number | null
     /**
-     * 'leave_rejoin': the rejoin got no new credentials and is leaving the
-     * channel to join it again (see `Player.voiceRejoining`).
+     * 'leave_rejoin': leaving the channel to join it again for a new voice
+     * server (see `Player.voiceRejoining`); `cause` says why.
      * 'worker_failed': the node lost the player (a NodeLink cluster worker
      * died); it is rebuilt on the node and joins voice fresh.
      * 'player_missing': the node's link came back but it no longer had the
@@ -2056,6 +2060,11 @@ declare module 'aqualink' {
       | 'leave_rejoin'
       | 'worker_failed'
       | 'player_missing'
+    /**
+     * With 'leave_rejoin'. 'no_credentials': a rejoin in the channel brought
+     * none. 'node_stalled': the node's own reconnect did not come through.
+     */
+    cause?: 'no_credentials' | 'node_stalled'
   }
 
   export interface RestoreInfo {

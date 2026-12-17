@@ -1207,7 +1207,7 @@ class AquaRecovery {
       }
     }
     // Every migration and in-place rebuild ends here.
-    newPlayer._armVoiceDeadline?.(RESTORE_VOICE_CHECK_MS, false, true)
+    newPlayer._armVoiceDeadline?.(RESTORE_VOICE_CHECK_MS, false, 'check')
   }
 
   // What a captured state restores without telling the node.
@@ -1712,7 +1712,7 @@ class AquaRecovery {
     }
     player.restored = info
     this.aqua.emit(AqualinkEvents.PlayerRestored, player, info)
-    player._armVoiceDeadline?.(RESTORE_VOICE_CHECK_MS, false, true)
+    player._armVoiceDeadline?.(RESTORE_VOICE_CHECK_MS, false, 'check')
     return info
   }
 

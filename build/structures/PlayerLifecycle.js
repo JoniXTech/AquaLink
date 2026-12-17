@@ -15,11 +15,16 @@ class PlayerLifecycle {
   // How long a voice close waits before it is acted on, so that a voice
   // change that was already under way when it arrived can show itself.
   static CLOSE_GRACE_MS = 2000
-  // How long a rejoin waits for Discord's new credentials before it leaves
-  // the channel for real, and how long that leave waits for Discord to
-  // confirm it before joining anyway.
+  // How long voice that needs a new server waits for one (a rejoin for
+  // Discord's credentials, a reconnecting node for its resume) before the
+  // player leaves the channel for real, and how long that leave waits for
+  // Discord to confirm it before joining anyway.
   static REJOIN_SERVER_WAIT_MS = 5000
   static LEAVE_CONFIRM_MS = 5000
+  // A dying Discord voice server takes hundreds of guilds with it at once.
+  // Each wait is shortened by a random part of this, which spreads their
+  // leaves without making any of them later.
+  static REJOIN_SPREAD_MS = 3000
 
   constructor(player, deps) {
     this.player = player
@@ -32,8 +37,12 @@ class PlayerLifecycle {
     this._deadlineSeq = 0
     this._rejoins = 0
     this._deadlineResent = false
-    this._deadlineCheck = false
+    this._deadlineKind = null
     this._deadlineUnreachable = 0
+    // The early look at a node's own reconnect was used in this outage, and
+    // the voice generation it was started for.
+    this._stallChecked = false
+    this._stallGeneration = -1
     this._leaveRejoinTimer = null
     this._leaveRejoinSeq = 0
   }
@@ -150,8 +159,46 @@ class PlayerLifecycle {
       this._leaveRejoinTimer = null
       if (player.destroyed || seq !== this._leaveRejoinSeq) return
       if (player.connection !== conn || (conn.token && conn.endpoint)) return
-      this._leaveAndJoin(seq)
-    }, PlayerLifecycle.REJOIN_SERVER_WAIT_MS)
+      this._leaveAndJoin('no_credentials')
+    }, this._serverWaitMs())
+  }
+
+  _serverWaitMs() {
+    return (
+      PlayerLifecycle.REJOIN_SERVER_WAIT_MS -
+      Math.random() * PlayerLifecycle.REJOIN_SPREAD_MS
+    )
+  }
+
+  // The node lost its voice socket and is resuming it on the server it has.
+  // That takes a moment or, when the voice server is gone, never works, and
+  // the node reports no close for it. Sending it the same credentials again
+  // changes nothing, so it is asked once the wait is over, and then only a
+  // new voice server helps (see _onNodeStalled).
+  nodeReconnecting() {
+    const player = this.player
+    if (player.destroyed || this._stallChecked) return
+    // The node repeats the event on every round of its own retries.
+    if (this._deadlineTimer && this._deadlineKind === 'stall') return
+    // A leave already on its way, or an adopted player's voice moving to
+    // this process: many of those at once can take longer than this.
+    if (player.connection?._selfLeave || player._adoptGuard) return
+    this._stallGeneration = player.connection?.generation
+    this.armVoiceDeadline(this._serverWaitMs(), false, 'stall')
+  }
+
+  // The reconnect did not come through. The same-channel join a rejoin
+  // starts with is skipped: Discord still counts the bot as connected to
+  // that voice server and sends no other. It costs no rejoin; whatever
+  // follows is the normal deadline's.
+  _onNodeStalled() {
+    if (this.player.connection.generation !== this._stallGeneration) {
+      // New credentials arrived meanwhile and get a wait of their own.
+      this._stallChecked = false
+      this.nodeReconnecting()
+      return
+    }
+    this._leaveAndJoin('node_stalled')
   }
 
   // Leaves the channel and joins it again, which always starts a new voice
@@ -160,21 +207,28 @@ class PlayerLifecycle {
   // connection hands it back here (no PlayerMove, no null-channel grace),
   // and `voiceRejoining` tells the host not to end the player over it.
   // The node keeps its player; the join's credentials replace its voice.
-  _leaveAndJoin(seq) {
+  // `cause` is 'no_credentials' or 'node_stalled'.
+  _leaveAndJoin(cause) {
     const player = this.player
     const conn = player.connection
+    this._cancelLeaveRejoin()
+    const seq = this._leaveRejoinSeq
+    player.connected = false
+    player._reconnecting = true
     player.voiceRejoining = true
     player.aqua?.emit?.(AqualinkEvents.PlayerReconnect, player, {
       code: null,
       fresh: true,
       resuming: false,
-      reason: 'leave_rejoin'
+      reason: 'leave_rejoin',
+      cause
     })
     if (player.destroyed || seq !== this._leaveRejoinSeq) return
     if (player.aqua?.debugTrace) {
       player.aqua._trace('player.voice.leaveRejoin', {
         guildId: player.guildId,
-        voiceChannel: player.voiceChannel
+        voiceChannel: player.voiceChannel,
+        cause
       })
     }
     // The join re-arms the deadline; it must not act on the leave.
@@ -231,15 +285,16 @@ class PlayerLifecycle {
   // playerUpdate. It is the only backstop, on every node type, and it does
   // not care what state the player's flags are in.
   // `ifNone` keeps a pending deadline: a voice PATCH belongs to the attempt
-  // that armed it and must not stretch that attempt's window. `check` is an
-  // early look (after a move or a re-send), which re-sends a lost update
-  // but leaves a handshake still in progress to the normal deadline.
-  armVoiceDeadline(ms = this._voiceDeadlineMs(), ifNone = false, check = false) {
+  // that armed it and must not stretch that attempt's window. `kind` is null
+  // for the normal deadline, or an early look: 'check' (after a move or a
+  // re-send) re-sends a lost update but leaves a handshake still in progress
+  // to the normal deadline, 'stall' is nodeReconnecting's.
+  armVoiceDeadline(ms = this._voiceDeadlineMs(), ifNone = false, kind = null) {
     const player = this.player
     if (player.destroyed || !player._pendingTimers) return
     if (this._deadlineTimer && ifNone) return
     this._clearDeadlineTimer()
-    this._deadlineCheck = check
+    this._deadlineKind = kind
     const seq = this._deadlineSeq
     this._deadlineTimer = player._createTimer(() => {
       this._deadlineTimer = null
@@ -263,6 +318,7 @@ class PlayerLifecycle {
     this._rejoins = 0
     this._deadlineResent = false
     this._deadlineUnreachable = 0
+    this._stallChecked = false
   }
 
   _clearDeadlineTimer() {
@@ -277,7 +333,10 @@ class PlayerLifecycle {
     const player = this.player
     if (player.destroyed || seq !== this._deadlineSeq) return
     const guildId = player.guildId
-    const check = this._deadlineCheck
+    const kind = this._deadlineKind
+    // Once per outage: the node repeats its event for as long as it retries,
+    // and early looks would keep the normal deadline from ever running out.
+    if (kind === 'stall') this._stallChecked = true
 
     // An idle player may get no playerUpdate at all, so `connected` is not
     // proof that it is down.
@@ -301,7 +360,7 @@ class PlayerLifecycle {
       player.aqua._trace('player.voiceDeadline', {
         guildId,
         node: node?.name,
-        check,
+        kind,
         unreachable,
         remoteConnected: !!remote?.state?.connected,
         rejoins: this._rejoins,
@@ -310,8 +369,12 @@ class PlayerLifecycle {
     }
 
     // Nothing is spent on a node that cannot answer: a gateway rejoin
-    // cannot fix its REST. Moved off it if it stays that way.
-    if (unreachable) return this._onNodeUnreachable(node)
+    // cannot fix its REST. Moved off it if it stays that way. An early look
+    // at a reconnect is not a missed deadline yet.
+    if (unreachable) {
+      if (kind === 'stall') return this.armVoiceDeadline()
+      return this._onNodeUnreachable(node)
+    }
     this._deadlineUnreachable = 0
 
     // _resuming is left alone: it decides TrackStart.resumed, and the
@@ -329,6 +392,8 @@ class PlayerLifecycle {
 
     const voiceChannel = this._functions.toId(player.voiceChannel)
     if (!voiceChannel || player.connection?.isWaitingForDisconnect) {
+      // Too early to end it: the null-channel grace may still be running.
+      if (kind === 'stall') return this.armVoiceDeadline()
       this._giveUp('no_channel', this._deadlinePayload())
       return
     }
@@ -342,15 +407,16 @@ class PlayerLifecycle {
     if (!nodeHasVoice && !this._deadlineResent) {
       if (player.connection?.resendVoiceUpdate(true)) {
         this._deadlineResent = true
-        this.armVoiceDeadline(DEADLINE_RECHECK_MS, false, true)
+        this.armVoiceDeadline(DEADLINE_RECHECK_MS, false, 'check')
         player.connection.flushVoiceUpdate()
         return
       }
     }
-    if (check && nodeHasVoice) {
+    if (kind === 'check' && nodeHasVoice) {
       this.armVoiceDeadline()
       return
     }
+    if (kind === 'stall') return this._onNodeStalled()
 
     if (this._rejoin(voiceChannel, null, 'voice_deadline')) return
     this._giveUp(
@@ -484,7 +550,8 @@ class PlayerLifecycle {
     if (player.destroyed || !conn || player.connection !== conn) return
 
     let action
-    if (!current || conn.generation !== generation) {
+    if (!current || conn.generation !== generation || conn._selfLeave) {
+      // With a leave already out, the join after it brings a new socket.
       action = 'old_connection'
     } else if (!player.voiceChannel || conn.isWaitingForDisconnect) {
       action = 'no_channel'
