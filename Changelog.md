@@ -176,6 +176,15 @@ suppression flags that could get stuck and leave a player silent for good.
   when its session resumes. A guild that has moved back to that node is
   left alone; a new session forgets the list.
 
+## Memory room in node stats
+
+- `node.stats.memory` keeps the memory room a NodeLink reports: `rss`,
+  `limit` and `available` (bytes; `available` is the room left under
+  `limit`) and `limitSource`. They are absent on nodes that do not send
+  them (Lavalink, older NodeLink), and a frame without one removes it, as
+  with `capacity`, so a node that stops reporting keeps no old number.
+  `statsUpdatedAt` says how fresh they are.
+
 ## Removed
 
 `Player.reconnectionRetries`, `_voiceRecovering`, `_isActivelyReconnecting`,

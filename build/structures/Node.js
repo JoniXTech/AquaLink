@@ -29,6 +29,8 @@ const OPS_STATS = 'stats'
 const OPS_READY = 'ready'
 const OPS_PLAYER_UPDATE = 'playerUpdate'
 const OPS_EVENT = 'event'
+// Bytes NodeLink may add to stats.memory: its RSS, its limit, the room left.
+const MEMORY_ROOM_KEYS = Object.freeze(['rss', 'limit', 'available'])
 // What a connection attempt was waiting for when it failed.
 const PHASE_WAIT = Object.freeze({
   dial: 'the WebSocket upgrade',
@@ -1319,14 +1321,22 @@ class Node {
     if (Number.isFinite(max) && max > 0) s.capacity = { maxPlayingPlayers: max }
     else delete s.capacity
 
-    if (payload.memory) {
-      const m = s.memory,
-        pm = payload.memory
+    const m = s.memory,
+      pm = payload.memory
+    if (pm) {
       if (pm.free !== undefined) m.free = pm.free
       if (pm.used !== undefined) m.used = pm.used
       if (pm.allocated !== undefined) m.allocated = pm.allocated
       if (pm.reservable !== undefined) m.reservable = pm.reservable
     }
+    // Like capacity: a node that stops reporting its memory room must not
+    // keep an old number, so a frame without a field removes it.
+    for (const key of MEMORY_ROOM_KEYS) {
+      if (Number.isFinite(pm?.[key])) m[key] = pm[key]
+      else delete m[key]
+    }
+    if (typeof pm?.limitSource === 'string') m.limitSource = pm.limitSource
+    else delete m.limitSource
 
     if (payload.cpu) {
       const c = s.cpu,
