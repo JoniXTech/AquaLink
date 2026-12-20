@@ -1447,6 +1447,14 @@ declare module 'aqualink' {
       used: number
       allocated: number
       reservable: number
+      /** NodeLink: resident set size, bytes */
+      rss?: number
+      /** NodeLink: the memory limit it runs under, bytes */
+      limit?: number
+      /** NodeLink: room left under `limit`, bytes */
+      available?: number
+      /** NodeLink: where `limit` came from */
+      limitSource?: string
     }
     cpu: NodeCpuStats
     frameStats: {
